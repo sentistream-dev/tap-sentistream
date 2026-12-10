@@ -303,8 +303,9 @@ class ArticlesStream(SentiStreamStream):
             "order": "ASC",
         }
         # The bookmark or start_date, whichever is later; `from` is inclusive, so the article at
-        # the bookmark comes again and the primary key folds it.
-        start = self.get_starting_replication_key_value(context)
+        # the bookmark comes again and the primary key folds it. After plan_history_limit, the
+        # plan's oldest day instead; the bookmark still moves only with the articles read.
+        start = self.history_start or self.get_starting_replication_key_value(context)
         if start:
             body["from"] = start
         if next_page_token:

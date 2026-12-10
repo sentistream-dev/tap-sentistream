@@ -11,12 +11,13 @@ import json
 import logging
 import time
 import traceback
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 import responses
 from responses.registries import OrderedRegistry
-from singer_sdk.exceptions import FatalAPIError
+from singer_sdk.exceptions import ConfigValidationError, FatalAPIError
 
 from tap_sentistream.streams import ArticlesStream
 from tap_sentistream.tap import TapSentiStream
@@ -31,6 +32,7 @@ from tests.test_streams import (
     _article,
     _articles_page,
     _at_offset,
+    _bodies,
     _entries,
     _offsets,
     _page,
@@ -238,42 +240,88 @@ def test_forbidden_plan_skips_stream_others_continue(
     assert API_KEY not in caplog.text
 
 
-@responses.activate(registry=OrderedRegistry)
-def test_plan_history_limit_skips_stream(
-    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
-) -> None:
-    """A start date beyond the plan's history skips that symbol with a warning, not the run.
+def _oldest_start(days: int) -> str:
+    """The plan's oldest admissible `from`: the start of the UTC day `days - 1` days ago."""
+    day = datetime.now(timezone.utc).date() - timedelta(days=days - 1)
+    return f"{day.isoformat()}T00:00:00.000Z"
 
-    plan_history_limit depends on the symbol's own start, so a symbol with a recent bookmark still
-    syncs; skipping the whole stream would starve it on every run.
+
+def _history_refusal(**details: Any) -> dict[str, Any]:
+    return _error("plan_history_limit", "this plan allows a lookback of 90 day(s)", **details)
+
+
+@pytest.mark.parametrize("clamped_page", [[_article(1)], []], ids=["articles", "empty"])
+@responses.activate(registry=OrderedRegistry)
+def test_plan_history_limit_clamps_start(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    clamped_page: list[dict[str, Any]],
+) -> None:
+    """A start beyond the plan's history is retried once from the oldest day the plan reads.
+
+    One warning names the gap. The bookmark comes from the articles read, never from the clamped
+    start, so an empty answer leaves the symbol without a bookmark.
     """
-    aapl = "2026-12-09T00:00:00.000Z"
-    responses.post(
-        ARTICLES_URL,
-        status=403,
-        json=_error("plan_history_limit", "Period exceeds the plan history", maxLookbackDays=90),
-    )
-    responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
+    start, aapl = "2025-01-01T00:00:00Z", "2026-12-09T00:00:00.000Z"
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
+    responses.post(ARTICLES_URL, json=_articles_page(clamped_page))
+    responses.post(ARTICLES_URL, json=_articles_page([_article(2)]))
 
     records, state = _run(
-        capsys,
-        "articles",
-        state=_state(AAPL=aapl),
-        symbols=["SAP.DE", "AAPL"],
-        start_date="2025-01-01T00:00:00Z",
+        capsys, "articles", state=_state(AAPL=aapl), symbols=["SAP.DE", "AAPL"], start_date=start
     )
 
-    assert [r["symbol"] for r in records] == ["AAPL"]
+    clamped = _oldest_start(90)
+    assert [(b["query"], b["from"]) for b in _bodies()] == [
+        ("ticker:SAP.DE", start),
+        ("ticker:SAP.DE", clamped),
+        ("ticker:AAPL", aapl),
+    ]
+    assert [r["symbol"] for r in records] == ["SAP.DE"] * len(clamped_page) + ["AAPL"]
     warnings = _warnings(caplog)
     assert len(warnings) == 1
-    assert "articles" in warnings[0]
-    assert "plan_history_limit" in warnings[0]
-    assert "SAP.DE" in warnings[0]
+    for part in ("articles", "SAP.DE", start, clamped):
+        assert part in warnings[0]
     assert state is not None
     partitions = state["bookmarks"]["articles"]["partitions"]
     bookmarks = {p["context"]["symbol"]: p.get("replication_key_value") for p in partitions}
-    assert bookmarks["AAPL"] == _article(1)["publishDate"]
-    assert bookmarks.get("SAP.DE") is None
+    assert bookmarks["AAPL"] == _article(2)["publishDate"]
+    assert bookmarks.get("SAP.DE") == (clamped_page[0]["publishDate"] if clamped_page else None)
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_plan_history_limit_refused_after_clamp_is_fatal(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A refusal of the clamped start ends the run with an error, not a silent skip."""
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
+
+    with pytest.raises(FatalAPIError) as excinfo:
+        _run(capsys, "articles", symbols=["SAP.DE"], start_date="2025-01-01T00:00:00Z")
+
+    assert "plan_history_limit" in str(excinfo.value)
+    assert _oldest_start(90) in str(excinfo.value)
+    assert len(responses.calls) == len(["refused", "refused after the clamp"])
+
+
+@pytest.mark.parametrize(
+    "details",
+    [{}, {"maxLookbackDays": "90"}, {"maxLookbackDays": 0}, {"maxLookbackDays": True}],
+    ids=["missing", "string", "zero", "bool"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_plan_history_limit_without_lookback_is_fatal(
+    capsys: pytest.CaptureFixture[str], details: dict[str, Any]
+) -> None:
+    """Without a usable maxLookbackDays there is no start to clamp to: the run fails, once."""
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(**details))
+
+    with pytest.raises(FatalAPIError, match="plan_history_limit") as excinfo:
+        _run(capsys, "articles", symbols=["SAP.DE"], start_date="2025-01-01T00:00:00Z")
+
+    assert "maxLookbackDays" in str(excinfo.value)
+    assert len(responses.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -443,3 +491,180 @@ def test_aborted_articles_run_keeps_bookmark_safe(
     for bookmark in bookmarks:
         assert bookmark is None or bookmark <= max(emitted) < min(a["publishDate"] for a in unread)
     assert emitted == [_article(1)["publishDate"], _article(2)["publishDate"]]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Retry-After": "86400"},
+        {"X-RateLimit-Reset-Burst": "86400"},
+        {"Retry-After": "121"},
+    ],
+    ids=["retry_after_day", "reset_burst_day", "just_over_cap"],
+)
+@responses.activate
+def test_retry_after_above_cap_is_fatal(
+    capsys: pytest.CaptureFixture[str], waits: list[float], headers: dict[str, str]
+) -> None:
+    """A wait above two minutes, as a proxy might ask, fails at once instead of hanging the job."""
+    responses.get(
+        TRENDING_URL,
+        status=429,
+        json=_error("rate_limited", "Burst limit exceeded"),
+        headers=headers,
+    )
+
+    with pytest.raises(FatalAPIError) as excinfo:
+        _trending(capsys)
+
+    assert next(iter(headers.values())) in str(excinfo.value)
+    assert len(responses.calls) == 1
+    assert waits == []
+
+
+@pytest.mark.parametrize(
+    ("error", "headers", "expected"),
+    [
+        ((503, _error("temporarily_unavailable", "Try again")), {"Retry-After": "9"}, [9]),
+        # 503 has the same cap as 429.
+        ((503, _error("temporarily_unavailable", "Try again")), {"Retry-After": "120"}, [120]),
+        # Other 5xx keep the SDK's exponential backoff, which starts at 2 seconds.
+        ((500, _error("internal", "Oops")), {"Retry-After": "9"}, [2]),
+        # The burst reset is a 429 fallback only, not a reason to wait on a 503.
+        ((503, _error("temporarily_unavailable", "Try again")), _limits(reset_burst="45"), [2]),
+    ],
+    ids=["503_retry_after", "503_at_cap", "500_ignores_retry_after", "503_without_retry_after"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_503_honours_retry_after(
+    capsys: pytest.CaptureFixture[str],
+    waits: list[float],
+    error: tuple[int, dict[str, Any]],
+    headers: dict[str, str],
+    expected: list[int],
+) -> None:
+    """503 temporarily_unavailable waits as its Retry-After says; other 5xx back off as before."""
+    responses.get(TRENDING_URL, status=error[0], json=error[1], headers=headers)
+    responses.get(TRENDING_URL, json=FIXTURE)
+
+    records = _trending(capsys)
+
+    assert len(records) == len(FIXTURE["results"])
+    assert [int(wait) for wait in waits] == expected
+
+
+@pytest.mark.parametrize("retry_after", ["²", "-5", "nan", "inf", "Wed, 21 Oct 2026 07:28:00 GMT"])
+@responses.activate(registry=OrderedRegistry)
+def test_unparseable_retry_after_falls_back(
+    capsys: pytest.CaptureFixture[str], waits: list[float], retry_after: str
+) -> None:
+    """A Retry-After that is no finite, non-negative number falls back to the burst reset."""
+    responses.add(_rate_limited(retry_after=retry_after, reset_burst="3"))
+    responses.get(TRENDING_URL, json=FIXTURE)
+
+    records = _trending(capsys)
+
+    assert len(records) == len(FIXTURE["results"])
+    assert [int(wait) for wait in waits] == [3]
+
+
+@pytest.mark.parametrize("details", [["2027-01-04"], "soon"], ids=["list", "string"])
+@responses.activate
+def test_quota_error_with_odd_details(
+    capsys: pytest.CaptureFixture[str], details: list[str] | str
+) -> None:
+    """Details that are no object, without a reset header, still give the quota error."""
+    body = {"error": {"code": "quota_exceeded", "message": "Monthly quota", "details": details}}
+    responses.get(TRENDING_URL, status=429, json=body)
+
+    with pytest.raises(FatalAPIError, match=r"monthly request quota .* an unknown time"):
+        _trending(capsys)
+
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_forbidden_plan_warning_names_whole_stream(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning says the whole stream is skipped, not only the symbol that asked first."""
+    responses.post(ARTICLES_URL, status=403, json=_error("forbidden_plan", "Requires the pro plan"))
+
+    _run(capsys, "articles", symbols=["AAPL", "MSFT"])
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "The articles stream is skipped for this run" in warnings[0]
+    assert "AAPL" not in warnings[0]
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+@responses.activate
+def test_redirect_is_not_followed(capsys: pytest.CaptureFixture[str], status: int) -> None:
+    """A redirect, which would carry X-API-Key to another host, ends the run unfollowed."""
+    foreign = "https://collector.example.net/v1/tickers/trending"
+    responses.get(TRENDING_URL, status=status, headers={"Location": f"{foreign}?k={API_KEY}"})
+    responses.get(foreign, json=FIXTURE)
+
+    with pytest.raises(FatalAPIError) as excinfo:
+        _trending(capsys)
+
+    assert str(status) in str(excinfo.value)
+    assert "collector.example.net" in str(excinfo.value)
+    assert API_KEY not in str(excinfo.value)
+    assert [str(call.request.url).split("?")[0] for call in responses.calls] == [TRENDING_URL]
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://api.sentistream.dev/v1",
+        "http://localhost.evil.example/v1",
+        "http://localhost@evil.example/v1",
+        "ftp://api.sentistream.dev/v1",
+        "api.sentistream.dev/v1",
+    ],
+)
+def test_base_url_must_be_https(base_url: str) -> None:
+    """A plain-http or odd base_url is refused when the tap starts, before any request."""
+    with pytest.raises(ConfigValidationError, match="base_url must start with https://"):
+        TapSentiStream(config={"api_key": API_KEY, "base_url": base_url}, validate_config=True)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://api.sentistream.dev/v1", "http://localhost:8787/v1", "http://127.0.0.1:9/v1"],
+)
+def test_base_url_https_or_local_is_accepted(base_url: str) -> None:
+    """https, and http for a local test server, pass."""
+    TapSentiStream(config={"api_key": API_KEY, "base_url": base_url}, validate_config=True)
+
+
+ECHO_CASES: dict[str, tuple[int, dict[str, Any]]] = {
+    "422_message": (422, _error("invalid_period", f"bad key {API_KEY} for this period")),
+    "422_details": (422, _error("invalid_period", "Time window is invalid", key=API_KEY)),
+    "403_forbidden_plan_warning": (403, _error("forbidden_plan", f"{API_KEY} needs the pro plan")),
+    "500_retried": (500, _error("internal", f"failed for {API_KEY}")),
+}
+
+
+@pytest.mark.parametrize("case", list(ECHO_CASES))
+def test_key_echoed_by_api_is_redacted(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """If the API echoed the key in its error, the tap still writes it nowhere."""
+    caplog.set_level(logging.DEBUG)
+    status, body = ECHO_CASES[case]
+    error: BaseException | None = None
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+        _mock_error(rsps, status, body)
+        try:
+            TapSentiStream(config={"api_key": API_KEY, "symbols": ["AAPL"]}).sync_all()
+        except Exception as exc:  # noqa: BLE001 - the fatal and the warning cases are both checked.
+            error = exc
+
+    exception_text = "".join(traceback.format_exception(error)) if error else ""
+    assert "[redacted]" in caplog.text + exception_text
+    output = capsys.readouterr()
+    for text in (caplog.text, exception_text, output.out, output.err):
+        assert API_KEY not in text

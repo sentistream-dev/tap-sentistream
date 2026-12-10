@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from singer_sdk import Tap
 from singer_sdk import typing as th  # JSON schema typing helpers
+from singer_sdk.exceptions import ConfigValidationError
 
 from tap_sentistream.client import DEFAULT_URL_BASE
 from tap_sentistream.streams import ArticlesStream, MarketSentimentStream, TrendingTickersStream
@@ -76,6 +78,16 @@ class TapSentiStream(Tap):
             description="Earliest record date to sync",
         ),
     ).to_dict()
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Refuse a base_url that would send the key in clear text, before any request."""
+        super().__init__(**kwargs)
+        base_url = self.config.get("base_url", DEFAULT_URL_BASE)
+        parts = urlsplit(base_url)
+        local = parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1"}
+        if not (parts.scheme == "https" and parts.hostname) and not local:
+            msg = "base_url must start with https:// (http:// only for localhost or 127.0.0.1)"
+            raise ConfigValidationError(msg, errors=[f"{msg}, got {base_url}"])
 
     @override
     def discover_streams(self) -> list[SentiStreamStream]:
