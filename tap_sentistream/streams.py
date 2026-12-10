@@ -5,10 +5,10 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from singer_sdk import typing as th
-from singer_sdk.pagination import OffsetPaginator
+from singer_sdk.pagination import JSONPathPaginator, OffsetPaginator
 
 from tap_sentistream.client import SentiStreamStream
 
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     import requests
     from singer_sdk.helpers.types import Context, Record
 
-# The API's largest `limit`; it refuses unknown query parameters, so this is not `pageSize`.
+# The API's largest page: `limit` on rankings (which refuse `pageSize`), `pageSize` on searches.
 PAGE_SIZE = 100
 # Each entity type names its identifier differently.
 ENTITY_ID_KEYS = ("companyId", "cryptoId", "commodityId")
@@ -60,6 +60,26 @@ class TotalOffsetPaginator(OffsetPaginator):
                 total,
             )
         return False
+
+
+class UniqueCursorPaginator(JSONPathPaginator):
+    """Follows `nextCursor` and stops, instead of looping, on a cursor it has seen before."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        """Read the cursor from the body's `nextCursor`."""
+        super().__init__("$.nextCursor")
+        self._logger = logger
+        self._seen: set[str] = set()
+
+    @override
+    def has_more(self, response: requests.Response) -> bool:
+        cursor = self.get_next(response)
+        if cursor in self._seen:
+            self._logger.warning("The server repeated cursor %s; stopping.", cursor)
+            return False
+        if cursor:
+            self._seen.add(cursor)
+        return True
 
 
 class TrendingTickersStream(SentiStreamStream):
@@ -203,4 +223,95 @@ class MarketSentimentStream(SentiStreamStream):
         period = row.get("period") or {}
         row["period_from"] = period.get("from")
         row["period_to"] = period.get("to")
+        return row
+
+
+class ArticlesStream(SentiStreamStream):
+    """News articles per symbol from POST /articles/search, incremental by publishDate."""
+
+    name = "articles"
+    path = "/articles/search"
+    http_method = "POST"
+    records_jsonpath = "$.articles[*]"
+    primary_keys = ("id", "symbol")
+    replication_key = "publishDate"
+
+    schema = th.PropertiesList(
+        th.Property("id", th.StringType, required=True),
+        th.Property("symbol", th.StringType, required=True),
+        th.Property("publishDate", th.DateTimeType, required=True),
+        th.Property("eventId", th.StringType),
+        th.Property("link", th.StringType),
+        th.Property("source", th.StringType),
+        th.Property("sourceTier", th.StringType),
+        th.Property("sourceType", th.StringType),
+        th.Property("title", th.StringType),
+        th.Property("summary", th.StringType),
+        th.Property("createdAt", th.DateTimeType),
+        th.Property("firstSeenAt", th.DateTimeType),
+        th.Property("availableAt", th.DateTimeType),
+        th.Property("revisedDate", th.DateTimeType),
+        th.Property("isUpdate", th.BooleanType),
+        th.Property("language", th.StringType),
+        th.Property("categories", th.ArrayType(th.StringType)),
+        th.Property("countries", th.ArrayType(th.StringType)),
+        th.Property("sentiment", th.StringType),
+        th.Property("sentimentScore", th.NumberType),
+        th.Property("confidence", th.NumberType),
+        th.Property("images", th.ArrayType(th.StringType)),
+        th.Property("clusterId", th.StringType),
+        th.Property("filingItems", th.ArrayType(th.StringType)),
+        th.Property("filingEvent", th.StringType),
+        th.Property("events", th.ArrayType(th.ObjectType())),
+        th.Property("companies", th.ArrayType(th.ObjectType())),
+    ).to_dict()
+
+    @override
+    @property
+    def is_sorted(self) -> bool:
+        """The requests ask for oldest first, so a cut run resumes from its bookmark."""
+        return True
+
+    @override
+    @property
+    def partitions(self) -> list[dict[str, Any]]:
+        """One partition per symbol, so each keeps its own bookmark."""
+        return [{"symbol": symbol} for symbol in self.config.get("symbols") or []]
+
+    @override
+    def get_new_paginator(self) -> UniqueCursorPaginator:
+        return UniqueCursorPaginator(self.logger)
+
+    @override
+    def get_records(self, context: Context | None) -> Iterable[dict[str, Any]]:
+        # Without partitions the SDK still calls once with no context.
+        if not context:
+            self.logger.warning("No symbols set; the articles stream reads nothing.")
+            return
+        yield from super().get_records(context)
+
+    @override
+    def prepare_request_payload(
+        self, context: Context | None, next_page_token: Any | None
+    ) -> dict[str, Any]:
+        # The cursor is only valid under the same orderBy and order, so both are always sent.
+        body: dict[str, Any] = {
+            # get_records returns early without a context, so there is one here.
+            "query": f"ticker:{cast('Context', context)['symbol']}",
+            "pageSize": PAGE_SIZE,
+            "orderBy": "publishDate",
+            "order": "ASC",
+        }
+        # The bookmark or start_date, whichever is later; `from` is inclusive, so the article at
+        # the bookmark comes again and the primary key folds it.
+        start = self.get_starting_replication_key_value(context)
+        if start:
+            body["from"] = start
+        if next_page_token:
+            body["cursor"] = next_page_token
+        return body
+
+    @override
+    def post_process(self, row: Record, context: Context | None = None) -> Record | None:
+        row["symbol"] = cast("Context", context)["symbol"]
         return row

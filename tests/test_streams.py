@@ -1,7 +1,7 @@
-"""Tests for the trending_tickers and market_sentiment streams.
+"""Tests for the trending_tickers, market_sentiment and articles streams.
 
-The fixtures are built by hand from the OpenAPI schemas TrendingEntry and MarketResponse; no
-response of a live API.
+The fixtures are built by hand from the OpenAPI schemas TrendingEntry, MarketResponse and
+ArticleSearchResponse; no response of a live API.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import copy
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -24,9 +24,11 @@ from tap_sentistream.tap import TapSentiStream
 API_KEY = "LSP-TEST"
 TRENDING_URL = "https://api.sentistream.dev/v1/tickers/trending"
 MARKET_URL = "https://api.sentistream.dev/v1/market/sentiment"
+ARTICLES_URL = "https://api.sentistream.dev/v1/articles/search"
 FIXTURES = Path(__file__).parent / "fixtures"
 FIXTURE = json.loads((FIXTURES / "trending.json").read_text())
 MARKET = json.loads((FIXTURES / "market.json").read_text())
+ARTICLES = json.loads((FIXTURES / "articles.json").read_text())
 
 
 @pytest.fixture(autouse=True)
@@ -35,14 +37,27 @@ def _no_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(SentiStreamStream, "backoff_max_tries", lambda _self: 1)
 
 
+def _run(
+    capsys: pytest.CaptureFixture[str],
+    stream: str,
+    state: dict[str, Any] | None = None,
+    **config: Any,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Sync one stream; return its records and its last state, as a target would read them."""
+    tap = TapSentiStream(config={"api_key": API_KEY, **config}, state=state, validate_config=True)
+    tap.streams[stream].sync()
+    messages = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    states = [m["value"] for m in messages if m["type"] == "STATE"]
+    return [m["record"] for m in messages if m["type"] == "RECORD"], (
+        states[-1] if states else None
+    )
+
+
 def _sync(
     capsys: pytest.CaptureFixture[str], stream: str = "trending_tickers", **config: Any
 ) -> list[dict[str, Any]]:
-    """Sync one stream and return the records it writes, as a target would read them."""
-    tap = TapSentiStream(config={"api_key": API_KEY, **config}, validate_config=True)
-    tap.streams[stream].sync()
-    messages = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    return [m["record"] for m in messages if m["type"] == "RECORD"]
+    """Sync one stream and return the records it writes."""
+    return _run(capsys, stream, **config)[0]
 
 
 def _entries(count: int) -> list[dict[str, Any]]:
@@ -239,3 +254,154 @@ def test_market_empty_markets(
     assert records == []
     assert len(responses.calls) == 1
     assert _warnings(caplog) == []
+
+
+def _article(i: int, publish_date: str | None = None) -> dict[str, Any]:
+    """The fixture's first article with its own id and, oldest first, its own publishDate."""
+    article = copy.deepcopy(ARTICLES["articles"][0])
+    article["id"] = f"3f1c2a4e-8b7d-4c1a-9e2f-{i:012d}"
+    article["publishDate"] = publish_date or f"2026-12-09T{i:02d}:00:00.000Z"
+    return article
+
+
+def _articles_page(
+    articles: list[dict[str, Any]], next_cursor: str | None = None
+) -> dict[str, Any]:
+    body = {**ARTICLES, "articles": articles}
+    if next_cursor is not None:
+        body["nextCursor"] = next_cursor
+    return body
+
+
+def _bodies() -> list[dict[str, Any]]:
+    return [json.loads(cast("bytes", call.request.body)) for call in responses.calls]
+
+
+def _bookmarks(state: dict[str, Any] | None) -> dict[str, str]:
+    assert state is not None
+    partitions = state["bookmarks"]["articles"]["partitions"]
+    return {p["context"]["symbol"]: p["replication_key_value"] for p in partitions}
+
+
+def _state(**bookmarks: str) -> dict[str, Any]:
+    partitions = [
+        {
+            "context": {"symbol": symbol},
+            "replication_key": "publishDate",
+            "replication_key_value": v,
+        }
+        for symbol, v in bookmarks.items()
+    ]
+    return {"bookmarks": {"articles": {"partitions": partitions}}}
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_articles_follow_next_cursor(capsys: pytest.CaptureFixture[str]) -> None:
+    """Two pages joined by nextCursor give every article once, tagged with its symbol.
+
+    OrderedRegistry serves each response once, so a third request fails the test.
+    """
+    responses.post(ARTICLES_URL, json=_articles_page(ARTICLES["articles"][:2], "c1"))
+    responses.post(ARTICLES_URL, json=_articles_page(ARTICLES["articles"][2:]))
+
+    records = _sync(capsys, "articles", symbols=["AAPL"])
+
+    assert [r["id"] for r in records] == [a["id"] for a in ARTICLES["articles"]]
+    assert {r["symbol"] for r in records} == {"AAPL"}
+    assert records[0]["companies"] == ARTICLES["articles"][0]["companies"]
+    assert records[0]["publishDate"] == ARTICLES["articles"][0]["publishDate"]
+    assert records[1]["events"] == ARTICLES["articles"][1]["events"]
+    assert records[1]["filingItems"] == ["8.01", "9.01"]
+    assert records[1]["summary"] is None
+    # Oldest first, so the bookmark only moves forward; the cursor is bound to this order.
+    page = {"query": "ticker:AAPL", "pageSize": 100, "orderBy": "publishDate", "order": "ASC"}
+    assert _bodies() == [page, {**page, "cursor": "c1"}]
+    # The route takes no query parameter (D-332): everything goes in the body.
+    assert [urlsplit(str(call.request.url)).query for call in responses.calls] == ["", ""]
+
+
+@pytest.mark.parametrize("cursors", [["c1", "c1"], ["c1", "c2", "c1"]])
+@responses.activate(registry=OrderedRegistry)
+def test_articles_stop_on_repeated_cursor(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture, cursors: list[str]
+) -> None:
+    """A cursor the server gave before ends the loop with a warning, not with another request.
+
+    OrderedRegistry serves each response once, so one more request fails the test.
+    """
+    for i, cursor in enumerate(cursors):
+        responses.post(ARTICLES_URL, json=_articles_page([_article(i)], cursor))
+
+    records = _sync(capsys, "articles", symbols=["AAPL"])
+
+    assert len(records) == len(cursors)
+    assert [body.get("cursor") for body in _bodies()] == [None, *cursors[:-1]]
+    assert any("repeated" in message for message in _warnings(caplog))
+
+
+@pytest.mark.parametrize("config", [{}, {"symbols": []}])
+@responses.activate
+def test_articles_skipped_without_symbols(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture, config: dict[str, Any]
+) -> None:
+    """Without symbols the stream sends no request and says so once."""
+    records = _sync(capsys, "articles", **config)
+
+    assert records == []
+    assert len(responses.calls) == 0
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "symbols" in warnings[0]
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_articles_incremental_state(capsys: pytest.CaptureFixture[str]) -> None:
+    """Run 1 starts at start_date and bookmarks the newest article; run 2 starts at that bookmark.
+
+    Run 2 gets no article, and its bookmark stays put instead of falling back to start_date.
+    """
+    start = "2026-12-01T00:00:00Z"
+    newest = ARTICLES["articles"][-1]["publishDate"]
+    responses.post(ARTICLES_URL, json=ARTICLES)
+    responses.post(ARTICLES_URL, json=_articles_page([]))
+
+    _, first = _run(capsys, "articles", symbols=["AAPL"], start_date=start)
+    _, second = _run(capsys, "articles", state=first, symbols=["AAPL"], start_date=start)
+
+    assert [body["from"] for body in _bodies()] == [start, newest]
+    assert _bookmarks(first) == {"AAPL": newest}
+    assert _bookmarks(second) == {"AAPL": newest}
+
+
+@responses.activate
+def test_articles_empty_results(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """`articles: []` ends the stream without records, error or warning."""
+    responses.post(ARTICLES_URL, json=_articles_page([]))
+
+    records = _sync(capsys, "articles", symbols=["AAPL"])
+
+    assert records == []
+    assert len(responses.calls) == 1
+    assert _warnings(caplog) == []
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_articles_symbols_keep_separate_state(capsys: pytest.CaptureFixture[str]) -> None:
+    """Each symbol starts at its own bookmark and moves only its own."""
+    aapl, sap = "2026-12-09T10:00:00.000Z", "2026-12-08T10:00:00.000Z"
+    newer = "2026-12-09T12:00:00.000Z"
+    responses.post(ARTICLES_URL, json=_articles_page([_article(0, newer)]))
+    responses.post(ARTICLES_URL, json=_articles_page([]))
+
+    records, state = _run(
+        capsys, "articles", state=_state(AAPL=aapl, **{"SAP.DE": sap}), symbols=["AAPL", "SAP.DE"]
+    )
+
+    assert [(b["query"], b["from"]) for b in _bodies()] == [
+        ("ticker:AAPL", aapl),
+        ("ticker:SAP.DE", sap),
+    ]
+    assert [r["symbol"] for r in records] == ["AAPL"]
+    assert _bookmarks(state) == {"AAPL": newer, "SAP.DE": sap}

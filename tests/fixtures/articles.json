@@ -1,0 +1,112 @@
+{
+  "articles": [
+    {
+      "id": "3f1c2a4e-8b7d-4c1a-9e2f-0a1b2c3d4e01",
+      "eventId": "evt_0001",
+      "link": "https://example.com/news/apple-supplier-outlook",
+      "source": "news:example.com/markets",
+      "sourceTier": "headline",
+      "title": "Apple supplier raises its outlook",
+      "summary": "A supplier of Apple raised its revenue outlook for the quarter.",
+      "publishDate": "2026-12-09T08:15:00.000Z",
+      "createdAt": "2026-12-09T08:16:12.345Z",
+      "revisedDate": null,
+      "isUpdate": false,
+      "language": "en",
+      "categories": ["technology", "earnings"],
+      "countries": ["US", "TW"],
+      "sentiment": "positive",
+      "sentimentScore": 0.62,
+      "confidence": 0.91,
+      "images": ["https://example.com/img/supplier.jpg"],
+      "clusterId": "7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c01",
+      "filingItems": null,
+      "filingEvent": null,
+      "companies": [
+        {
+          "companyId": "1000000000000000001",
+          "groupId": "1000000000000000001",
+          "name": "Apple Inc.",
+          "ticker": "AAPL",
+          "exchange": "XNAS",
+          "isin": "US0378331005",
+          "isins": ["US0378331005"],
+          "openfigi": "BBG000B9XRY4",
+          "country": "US",
+          "sector": "Technology",
+          "industry": "Consumer Electronics",
+          "confidence": 0.97,
+          "primaryListing": { "ticker": "AAPL", "exchange": "XNAS", "country": "US" },
+          "otherListings": [{ "ticker": "APC", "exchange": "XETR", "country": "DE" }],
+          "logo": null
+        }
+      ]
+    },
+    {
+      "id": "3f1c2a4e-8b7d-4c1a-9e2f-0a1b2c3d4e02",
+      "eventId": "evt_0002",
+      "link": "https://example.com/filings/aapl-8k",
+      "source": "news:example.com/filings",
+      "sourceTier": "regulatory",
+      "title": "Apple files a current report",
+      "summary": null,
+      "publishDate": "2026-12-09T13:40:00.000Z",
+      "createdAt": "2026-12-09T13:41:00.000Z",
+      "revisedDate": "2026-12-09T15:00:00.000Z",
+      "isUpdate": true,
+      "language": "en",
+      "categories": [],
+      "countries": ["US"],
+      "sentiment": null,
+      "sentimentScore": null,
+      "confidence": null,
+      "images": [],
+      "clusterId": null,
+      "filingItems": ["8.01", "9.01"],
+      "filingEvent": "other_events",
+      "events": [
+        {
+          "type": "capital_action",
+          "direction": "neutral",
+          "importance": "medium",
+          "confidence": 0.74,
+          "companyIds": ["1000000000000000001"],
+          "subtype": "buyback"
+        }
+      ],
+      "companies": []
+    },
+    {
+      "id": "3f1c2a4e-8b7d-4c1a-9e2f-0a1b2c3d4e03",
+      "eventId": "evt_0003",
+      "link": "https://example.com/news/apple-retail",
+      "source": "news:example.com/top",
+      "sourceTier": "headline",
+      "sourceType": "financial_media",
+      "title": "Apple opens a new store",
+      "summary": "Apple opened a store in Berlin.",
+      "publishDate": "2026-12-09T19:05:30.250Z",
+      "createdAt": "2026-12-09T19:06:00.000Z",
+      "revisedDate": null,
+      "isUpdate": false,
+      "language": "de",
+      "categories": ["retail"],
+      "countries": ["DE"],
+      "sentiment": "neutral",
+      "sentimentScore": 0.04,
+      "confidence": 0.66,
+      "images": [],
+      "clusterId": null,
+      "filingItems": null,
+      "filingEvent": null,
+      "companies": []
+    }
+  ],
+  "period": {
+    "from": "2026-12-03",
+    "to": "2026-12-09",
+    "days": 7,
+    "window": null,
+    "isLive": false
+  }
+}
