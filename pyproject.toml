@@ -43,9 +43,9 @@ s3 = [
 
 [project.urls]
 Homepage = "https://sentistream.dev"
-Repository = "https://github.com/sentistream/tap-sentistream"
-Issues = "https://github.com/sentistream/tap-sentistream/issues"
-Documentation = "https://github.com/sentistream/tap-sentistream#readme"
+Repository = "https://github.com/sentistream-dev/tap-sentistream"
+Issues = "https://github.com/sentistream-dev/tap-sentistream/issues"
+Documentation = "https://github.com/sentistream-dev/tap-sentistream#readme"
 
 [project.scripts]
 # CLI declaration
