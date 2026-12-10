@@ -1,0 +1,111 @@
+{
+  "results": [
+    {
+      "entity": {
+        "companyId": "cmp_0001",
+        "groupId": "grp_0001",
+        "name": "Example Corp",
+        "ticker": "EXMP",
+        "exchange": "XNAS",
+        "isin": "US0000000001",
+        "isins": ["US0000000001"],
+        "openfigi": null,
+        "country": "US"
+      },
+      "buzzScore": 87.4,
+      "signal": "hot",
+      "signalConfidence": 72,
+      "trend": "rising",
+      "trendBasis": "full",
+      "mentions": 1520,
+      "sentimentScore": 0.31,
+      "trendHistory": [41.2, 44.8, null, 52.1, 60.3, 71.9, 87.4],
+      "socialDominance": 4.2,
+      "sentimentRelative": 0.4,
+      "attentionZ": 2.8,
+      "attentionSpike": true,
+      "spikeEvent": {
+        "type": "earnings",
+        "subtype": null,
+        "direction": "positive",
+        "importance": "high",
+        "articleId": "art_0001",
+        "title": "Example Corp reports quarterly results",
+        "url": "https://news.example.com/example-corp-results",
+        "publishedAt": "2026-12-09T21:05:00Z"
+      },
+      "divergence": 0.1,
+      "bullishPct": 0.52,
+      "bearishPct": 0.18,
+      "uniquePosts": 1520,
+      "uniqueSources": 211,
+      "totalUpvotes": 48211
+    },
+    {
+      "entity": {
+        "cryptoId": "cry_0001",
+        "symbol": "EXC",
+        "name": "Example Coin",
+        "marketCapRank": 12,
+        "logo": null
+      },
+      "buzzScore": 40.0,
+      "signal": null,
+      "signalConfidence": null,
+      "trend": null,
+      "trendBasis": "thin",
+      "mentions": 12,
+      "sentimentScore": null,
+      "trendHistory": [null, null, null, null, null, 3.1, 40.0],
+      "socialDominance": null,
+      "sentimentRelative": null,
+      "attentionZ": null,
+      "attentionSpike": false,
+      "spikeEvent": null,
+      "divergence": null,
+      "bullishPct": null,
+      "bearishPct": null,
+      "uniquePosts": 12,
+      "uniqueSources": null,
+      "totalUpvotes": null
+    },
+    {
+      "entity": {
+        "commodityId": "com_0001",
+        "symbol": "XMT",
+        "name": "Example Metal",
+        "logo": null
+      },
+      "buzzScore": 12.5,
+      "signal": "neutral",
+      "signalConfidence": 31,
+      "trend": "stable",
+      "trendBasis": "full",
+      "mentions": 88,
+      "sentimentScore": -0.05,
+      "trendHistory": [10.0, 11.2, 12.0, 12.1, 12.9, 12.4, 12.5],
+      "socialDominance": 0.3,
+      "sentimentRelative": -0.1,
+      "attentionZ": 0.2,
+      "attentionSpike": false,
+      "spikeEvent": null,
+      "divergence": 0.0,
+      "bullishPct": 0.21,
+      "bearishPct": 0.25,
+      "uniquePosts": 88,
+      "uniqueSources": 30,
+      "totalUpvotes": 940
+    }
+  ],
+  "total": 3,
+  "period": {
+    "from": "2026-12-09T12:00:00Z",
+    "to": "2026-12-10T12:00:00Z",
+    "days": 1,
+    "window": "24h",
+    "isLive": true
+  },
+  "platform": "reddit",
+  "scope": "all",
+  "warnings": []
+}
