@@ -1,29 +1,31 @@
 [build-system]
 requires = [
     "hatchling>=1,<2",
-    "hatch-vcs>=0.5",
 ]
 build-backend = "hatchling.build"
 
 [project]
 name = "tap-sentistream"
-dynamic = ["version"]
+# The release workflow refuses a tag that is not "v" + this version.
+version = "0.1.0"
 description = "Singer tap for SentiStream, built with the Meltano Singer SDK."
 readme = "README.md"
-authors = [{ name = "SentiStream" }]
+authors = [{ name = "Tobias Fladung", email = "info@sentistream.dev" }]
 keywords = [
     "ELT",
+    "Meltano",
+    "Singer",
     "SentiStream",
+    "sentiment",
 ]
 classifiers = [
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15",
 ]
 license = "Apache-2.0"
 license-files = [ "LICENSE" ]
@@ -38,6 +40,12 @@ dependencies = [
 s3 = [
     "s3fs>=2026.1.0",
 ]
+
+[project.urls]
+Homepage = "https://sentistream.dev"
+Repository = "https://github.com/sentistream/tap-sentistream"
+Issues = "https://github.com/sentistream/tap-sentistream/issues"
+Documentation = "https://github.com/sentistream/tap-sentistream#readme"
 
 [project.scripts]
 # CLI declaration
@@ -57,10 +65,6 @@ typing = [
     "mypy>=2.1",
     "ty>=1",
 ]
-
-[tool.hatch.version]
-fallback-version = "0.1.0.dev0"
-source = "vcs"
 
 [tool.mypy]
 enable_error_code = [
