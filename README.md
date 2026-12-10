@@ -56,7 +56,7 @@ To see every setting and capability, run `tap-sentistream --about`.
 
 ### The first run of `articles`
 
-Without `start_date` or a bookmark the API returns the last 7 days. The API refuses periods over 365 days, so the tap cuts an older start to 363 days and logs a warning. If your plan has less history, the tap asks once more from the oldest day the plan allows, and warns again. If that fails too, the run stops with an error.
+Without `start_date` or a bookmark the API returns the last 7 days. The API refuses periods over 365 days, so the tap cuts an older start to 363 days. A start before the first day of data moves to that day, because no records exist before it. If your plan has less history, the tap asks once more from the oldest day the plan allows. Each of these moves happens at most once per symbol and run, and one warning names them all. If the API refuses the moved start again, the run stops with an error.
 
 ### Limits
 

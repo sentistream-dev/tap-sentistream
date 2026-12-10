@@ -6,7 +6,7 @@ import json
 import math
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -29,14 +29,18 @@ if TYPE_CHECKING:
 DEFAULT_URL_BASE = "https://api.sentistream.dev/v1"
 # 403 codes that refuse a feature or a period of the account's plan, not the key.
 PLAN_REFUSALS = ("forbidden_plan", "plan_history_limit")
+# The 422 code for a start before the API's first day of data; details.availableSince names it.
+DATA_NOT_AVAILABLE = "data_not_available"
+# The refusals of a start that the tap moves once per partition and run.
+CLAMPED_REFUSALS = (DATA_NOT_AVAILABLE, "plan_history_limit")
 # The longest wait the tap accepts from the API; a longer one would stall a scheduled job.
 MAX_RETRY_WAIT = 120
 # The API's longest period: 365 UTC days including today; a longer one is 422 invalid_period.
 MAX_PERIOD_DAYS = 365
 
 
-class PlanRefusedError(FatalAPIError):
-    """A 403 for the account's plan, with the API's code and details."""
+class RefusedError(FatalAPIError):
+    """A 403 for the account's plan or a 422 data_not_available, with the API's code and details."""
 
     def __init__(self, code: str, message: str, details: dict[str, Any]) -> None:
         """Keep the API's error code and details next to the readable message."""
@@ -52,6 +56,17 @@ def _api_error(response: requests.Response) -> dict[str, Any]:
     except (ValueError, KeyError, TypeError):
         return {}
     return error if isinstance(error, dict) else {}
+
+
+def _calendar_day(value: object) -> str | None:
+    """`value` if it is a real YYYY-MM-DD day in ASCII digits, else None."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return None
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value
 
 
 def _day_start(days_ago: int) -> str:
@@ -107,9 +122,9 @@ class SentiStreamStream(RESTStream):
     # Set by a forbidden_plan refusal, which applies to every partition of the stream.
     _plan_refused = False
 
-    # While a partition retries after plan_history_limit: the oldest start the plan reads, for
-    # streams that send `from`.
-    history_start: str | None = None
+    # While a partition reads from a start the tap moved (cap, plan history, first day of data):
+    # that start, for streams that send `from`. Never a bookmark; those come from the records.
+    adjusted_start: str | None = None
 
     @override
     @property
@@ -163,8 +178,10 @@ class SentiStreamStream(RESTStream):
                 f"at {reset}. Stopped without sending more requests."
             )
             raise FatalAPIError(self._redact(msg))
-        if status == HTTPStatus.FORBIDDEN and code in PLAN_REFUSALS:
-            raise PlanRefusedError(code, self.response_error_message(response), details)
+        if (status == HTTPStatus.FORBIDDEN and code in PLAN_REFUSALS) or (
+            status == HTTPStatus.UNPROCESSABLE_ENTITY and code == DATA_NOT_AVAILABLE
+        ):
+            raise RefusedError(code, self.response_error_message(response), details)
         wait = _retry_after(response)
         if wait is not None and wait > MAX_RETRY_WAIT:
             msg = (
@@ -222,56 +239,62 @@ class SentiStreamStream(RESTStream):
 
     @override
     def get_records(self, context: Context | None) -> Iterable[dict[str, Any]]:
-        """Cap an old start; skip the stream on forbidden_plan; retry on plan_history_limit."""
+        """Cap an old start, skip the stream on forbidden_plan, and move a refused start.
+
+        A partition asks at most three times: once, then once more for each of the two clamps
+        (data_not_available, plan_history_limit), in the order the API refuses them. The API checks
+        the first day of data before the plan's history. One warning names every move.
+        """
         if self._plan_refused:
             return
         requested = self.get_starting_replication_key_value(context)
-        capped = self._year_capped_start(requested)
-        self.history_start = capped
+        self.adjusted_start = self._year_capped_start(requested)
+        reasons = [f"the API serves at most {MAX_PERIOD_DAYS} days"] if self.adjusted_start else []
+        clamped: list[str] = []
         emitted = 0
-        clamped = False
         try:
-            for record in super().get_records(context):
-                emitted += 1
-                yield record
-        except PlanRefusedError as error:
-            if error.code == "forbidden_plan":
-                self.logger.warning(
-                    "%s. The %s stream is skipped for this run; the other streams go on.",
-                    error,
-                    self.name,
-                )
-                self._plan_refused = True
-                return
-            if emitted:
-                # A restart from a later start would emit records older than these.
-                msg = (
-                    f"{error}. It came after {emitted} record(s) of {context} were written, so "
-                    "the run stops instead of restarting from a later start."
-                )
-                raise FatalAPIError(msg) from error
-            # A start beyond the plan asks twice on every run (the 403, then the clamp); the
-            # clamp's warning also names the cap, so each partition warns once per run.
-            clamped = True
-            yield from self._records_from_oldest_day(context, error, requested)
+            # Each pass returns, raises, or clamps for a code not clamped before; so it ends.
+            for _ in range(len(CLAMPED_REFUSALS) + 1):
+                try:
+                    for record in super().get_records(context):
+                        emitted += 1
+                        yield record
+                except RefusedError as error:  # noqa: PERF203 - at most three passes, each a request.
+                    if error.code == "forbidden_plan":
+                        self.logger.warning(
+                            "%s. The %s stream is skipped for this run; the other streams go on.",
+                            error,
+                            self.name,
+                        )
+                        self._plan_refused = True
+                        return
+                    if emitted:
+                        # A restart from a later start would emit records older than these.
+                        msg = (
+                            f"{error}. It came after {emitted} record(s) of {context} were "
+                            "written, so the run stops instead of restarting from a later start."
+                        )
+                        raise FatalAPIError(msg) from error
+                    sent = self.adjusted_start or requested
+                    self.adjusted_start, reason = self._clamped_start(error, sent, clamped)
+                    reasons.append(reason)
+                    clamped.append(error.code)
+                else:
+                    return
         finally:
-            self.history_start = None
-            if capped and not clamped:
-                self._warn_start_moved(
-                    context, requested, capped, f"the API serves at most {MAX_PERIOD_DAYS} days"
+            if reasons:
+                # Only a move to the first day of data leaves no records behind the new start.
+                lost = "do not exist" if clamped[-1:] == [DATA_NOT_AVAILABLE] else "are not synced"
+                self.logger.warning(
+                    "%s %s: %s, so the start moves from %s to %s; records before it %s.",
+                    self.name,
+                    context,
+                    " and ".join(reasons),
+                    requested,
+                    self.adjusted_start,
+                    lost,
                 )
-
-    def _warn_start_moved(
-        self, context: Context | None, requested: str | None, start: str, reason: str
-    ) -> None:
-        self.logger.warning(
-            "%s %s: %s, so the start moves from %s to %s; records before it are not synced.",
-            self.name,
-            context,
-            reason,
-            requested,
-            start,
-        )
+            self.adjusted_start = None
 
     @staticmethod
     def _year_capped_start(start: str | None) -> str | None:
@@ -284,10 +307,35 @@ class SentiStreamStream(RESTStream):
             return None
         return cap
 
-    def _records_from_oldest_day(
-        self, context: Context | None, error: PlanRefusedError, requested: str | None
-    ) -> Iterable[dict[str, Any]]:
-        """Retry once from the oldest day the plan reads; fail if that is unknown or refused."""
+    @staticmethod
+    def _clamped_start(
+        error: RefusedError, sent: str | None, clamped: list[str]
+    ) -> tuple[str, str]:
+        """The start to ask from after `error`, and why; fatal when there is none to try."""
+        if error.code in clamped:
+            what = (
+                "the first day of data"
+                if error.code == DATA_NOT_AVAILABLE
+                else "the plan's oldest day"
+            )
+            msg = f"{error}. Refused again from {sent}, {what}."
+            raise FatalAPIError(msg) from error
+        if error.code == DATA_NOT_AVAILABLE:
+            if not sent:
+                # No `from` was sent, so the tap's start was not the cause.
+                raise error
+            since = _calendar_day(error.details.get("availableSince"))
+            if since is None:
+                msg = (
+                    f"{error}. The API named no availableSince day (YYYY-MM-DD) to start from; "
+                    "set start_date on or after the first day of data."
+                )
+                raise FatalAPIError(msg) from error
+            start = f"{since}T00:00:00.000Z"
+            if _instant(start) <= _instant(sent):
+                # The start is already on or after the first day of data; a retry would not help.
+                raise error
+            return start, f"data starts on {since}"
         days = error.details.get("maxLookbackDays")
         if type(days) is not int or days < 1:
             msg = (
@@ -298,17 +346,4 @@ class SentiStreamStream(RESTStream):
         # A day newer than the API's bound (today - (days - 1)), so a retry past 00:00 UTC passes;
         # for a 1-day plan that would be tomorrow, so it gets the exact bound (today) instead.
         # shortcut: loses one day of history at the edge, tighten if the API ever exposes its clock
-        self.history_start = _day_start(days - 2 if days > 1 else 0)
-        self._warn_start_moved(
-            context,
-            requested,
-            self.history_start,
-            f"the plan reads {days} days (the API at most {MAX_PERIOD_DAYS})",
-        )
-        try:
-            yield from super().get_records(context)
-        except PlanRefusedError as again:
-            msg = f"{again}. Refused again from {self.history_start}, the plan's oldest day."
-            raise FatalAPIError(msg) from again
-        finally:
-            self.history_start = None
+        return _day_start(days - 2 if days > 1 else 0), f"the plan reads {days} days"

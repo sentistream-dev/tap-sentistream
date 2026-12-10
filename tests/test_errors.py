@@ -34,6 +34,7 @@ from tests.test_streams import (
     _articles_page,
     _at_offset,
     _bodies,
+    _bookmarks,
     _entries,
     _hours_ago,
     _offsets,
@@ -928,3 +929,259 @@ def test_start_at_the_exact_api_bound_is_capped(capsys: pytest.CaptureFixture[st
     _run(capsys, "articles", symbols=["AAPL"], start_date=_day_start(YEAR_CAP_DAYS + 1))
 
     assert [b["from"] for b in _bodies()] == [_day_start(YEAR_CAP_DAYS)]
+
+
+class _Noon(datetime):
+    """A clock frozen at 2026-12-10 12:00 UTC, so staging's first day of data stays in range."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> _Noon:  # noqa: ARG003 - always UTC.
+        return cls(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+
+# Staging's answer to a start before its first day of data, as recorded; the request id is made up.
+STAGING_NOT_AVAILABLE = {
+    "error": {
+        "code": "data_not_available",
+        "message": "data starts on 2026-01-01",
+        "details": {"availableSince": "2026-01-01"},
+        "requestId": "req_staging",
+    }
+}
+FIRST_DAY = "2026-01-01T00:00:00.000Z"
+# On _Noon, a 90-day plan's clamp: one day newer than the API's bound 2026-09-12.
+PLAN_DAY = "2026-09-13T00:00:00.000Z"
+
+
+def _not_available(since: str) -> dict[str, Any]:
+    return _error("data_not_available", f"data starts on {since}", availableSince=since)
+
+
+@pytest.mark.parametrize(
+    ("config", "state"),
+    [
+        ({"start_date": "2025-12-15T00:00:00Z"}, None),
+        ({}, _state(AAPL="2025-12-15T00:00:00Z")),
+    ],
+    ids=["start_date", "bookmark"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_data_not_available_clamps_to_first_day(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+    state: dict[str, Any] | None,
+) -> None:
+    """A start before the first day of data is retried once from that day, with one warning."""
+    monkeypatch.setattr(client, "datetime", _Noon)
+    responses.post(ARTICLES_URL, status=422, json=STAGING_NOT_AVAILABLE)
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
+
+    records, new_state = _run(capsys, "articles", state=state, symbols=["AAPL"], **config)
+
+    assert [b["from"] for b in _bodies()] == ["2025-12-15T00:00:00Z", FIRST_DAY]
+    assert len(records) == 1
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    for part in ("articles", "AAPL", "2025-12-15T00:00:00Z", FIRST_DAY, "do not exist"):
+        assert part in warnings[0]
+    assert _bookmarks(new_state) == {"AAPL": _article(1)["publishDate"]}
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {},
+        {"availableSince": None},
+        {"availableSince": "2026-1-1"},
+        {"availableSince": "2026-02-30"},
+        {"availableSince": "2026-01-01T00:00:00Z"},
+        {"availableSince": 20260101},
+    ],
+    ids=["missing", "null", "short", "impossible_day", "timestamp", "number"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_data_not_available_without_valid_since_is_fatal(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, details: dict[str, Any]
+) -> None:
+    """Without a YYYY-MM-DD availableSince there is no day to start from: the run fails, once."""
+    monkeypatch.setattr(client, "datetime", _Noon)
+    responses.post(
+        ARTICLES_URL, status=422, json=_error("data_not_available", "data starts later", **details)
+    )
+
+    with pytest.raises(FatalAPIError, match="data_not_available") as excinfo:
+        _run(capsys, "articles", symbols=["AAPL"], start_date="2025-12-15T00:00:00Z")
+
+    assert "availableSince" in str(excinfo.value)
+    assert len(responses.calls) == 1
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_data_not_available_without_from_is_fatal(capsys: pytest.CaptureFixture[str]) -> None:
+    """Without a `from`, the tap's start was not the cause: the run fails with the API's message."""
+    responses.post(ARTICLES_URL, status=422, json=STAGING_NOT_AVAILABLE)
+
+    with pytest.raises(FatalAPIError) as excinfo:
+        _run(capsys, "articles", symbols=["AAPL"])
+
+    assert str(excinfo.value).startswith(
+        "articles: 422 data_not_available: data starts on 2026-01-01"
+    )
+    assert "from" not in _bodies()[0]
+    assert len(responses.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [(422, STAGING_NOT_AVAILABLE), (422, STAGING_NOT_AVAILABLE)],
+        [(422, STAGING_NOT_AVAILABLE), (403, _history_refusal(maxLookbackDays=90))] * 2,
+        [
+            (422, STAGING_NOT_AVAILABLE),
+            (403, _history_refusal(maxLookbackDays=90)),
+            (403, _history_refusal(maxLookbackDays=90)),
+        ],
+        [
+            (403, _history_refusal(maxLookbackDays=90)),
+            (422, _not_available("2026-10-01")),
+            (422, _not_available("2026-10-01")),
+        ],
+    ],
+    ids=["since_twice", "since_plan_since", "since_plan_plan", "plan_since_since"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_each_clamp_happens_once(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[tuple[int, dict[str, Any]]],
+) -> None:
+    """A refusal of a start already clamped for the same reason ends the run; nothing loops.
+
+    OrderedRegistry serves each response once, so a request past the fatal one fails differently.
+    """
+    monkeypatch.setattr(client, "datetime", _Noon)
+    for status, body in answers:
+        responses.post(ARTICLES_URL, status=status, json=body)
+    fatal = 3 if len(answers) > 2 else 2  # noqa: PLR2004 - requests up to the second same refusal.
+
+    with pytest.raises(FatalAPIError, match="Refused again") as excinfo:
+        _run(capsys, "articles", symbols=["AAPL"], start_date="2025-12-15T00:00:00Z")
+
+    assert _bodies()[-1]["from"] in str(excinfo.value)
+    assert len(responses.calls) == fatal
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected"),
+    [
+        (
+            [(422, STAGING_NOT_AVAILABLE), (403, _history_refusal(maxLookbackDays=90))],
+            (["2025-12-15T00:00:00Z", FIRST_DAY, PLAN_DAY], ("2026-01-01", "90 days")),
+        ),
+        (
+            [(403, _history_refusal(maxLookbackDays=90)), (422, _not_available("2026-10-01"))],
+            (
+                ["2025-12-15T00:00:00Z", PLAN_DAY, "2026-10-01T00:00:00.000Z"],
+                ("90 days", "2026-10-01", "do not exist"),
+            ),
+        ),
+    ],
+    ids=["since_then_plan", "plan_then_since"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_data_not_available_and_plan_history_in_one_run(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[tuple[int, dict[str, Any]]],
+    expected: tuple[list[str], tuple[str, ...]],
+) -> None:
+    """Both clamps in one run, in the order the API refuses them, give one warning.
+
+    The API checks the first day of data first (period.ts finish()), so plan-then-since needs a
+    first day later than the plan's oldest; the tap handles either order the same way.
+    """
+    starts, reasons = expected
+    monkeypatch.setattr(client, "datetime", _Noon)
+    for status, body in answers:
+        responses.post(ARTICLES_URL, status=status, json=body)
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
+
+    records, _ = _run(capsys, "articles", symbols=["AAPL"], start_date=starts[0])
+
+    assert [b["from"] for b in _bodies()] == starts
+    assert len(records) == 1
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    for part in ("articles", "AAPL", starts[0], starts[-1], *reasons):
+        assert part in warnings[0]
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_start_older_than_a_year_then_data_not_available(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old start is capped first, then moved to the first day of data, in one warning."""
+    monkeypatch.setattr(client, "datetime", _Noon)
+    responses.post(ARTICLES_URL, status=422, json=STAGING_NOT_AVAILABLE)
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
+
+    records, _ = _run(capsys, "articles", symbols=["AAPL"], start_date="2024-01-01T00:00:00Z")
+
+    assert [b["from"] for b in _bodies()] == ["2025-12-12T00:00:00.000Z", FIRST_DAY]
+    assert len(records) == 1
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    for part in ("articles", "AAPL", "2024-01-01T00:00:00Z", FIRST_DAY, "365", "2026-01-01"):
+        assert part in warnings[0]
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_data_not_available_after_records_is_fatal(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal on a later page fails loudly instead of restarting behind emitted records."""
+    monkeypatch.setattr(client, "datetime", _Noon)
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)], "c1"))
+    responses.post(ARTICLES_URL, status=422, json=STAGING_NOT_AVAILABLE)
+
+    with pytest.raises(FatalAPIError, match="data_not_available") as excinfo:
+        _run(capsys, "articles", symbols=["AAPL"], start_date="2025-12-15T00:00:00Z")
+
+    assert "after 1 record" in str(excinfo.value)
+    assert len(responses.calls) == len(["page 1", "page 2 refused"])
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        (_state(AAPL="2025-12-15T00:00:00.000Z"), {"AAPL": "2025-12-15T00:00:00.000Z"}),
+        (None, {"AAPL": None}),
+    ],
+    ids=["bookmark", "start_date"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_data_not_available_keeps_bookmark(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    state: dict[str, Any] | None,
+    expected: dict[str, str | None],
+) -> None:
+    """The clamped start is never stored: an empty clamped run leaves the bookmark as it was."""
+    monkeypatch.setattr(client, "datetime", _Noon)
+    responses.post(ARTICLES_URL, status=422, json=STAGING_NOT_AVAILABLE)
+    responses.post(ARTICLES_URL, json=_articles_page([]))
+
+    _, new_state = _run(
+        capsys, "articles", state=state, symbols=["AAPL"], start_date="2025-12-15T00:00:00Z"
+    )
+
+    assert _bodies()[1]["from"] == FIRST_DAY
+    assert new_state is not None
+    partitions = new_state["bookmarks"]["articles"]["partitions"]
+    bookmarks = {p["context"]["symbol"]: p.get("replication_key_value") for p in partitions}
+    assert bookmarks == expected
