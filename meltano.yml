@@ -1,0 +1,62 @@
+send_anonymous_usage_stats: true
+project_id: "tap-sentistream"
+default_environment: test
+requires_meltano: ">=4.0"
+environments:
+- name: test
+plugins:
+  extractors:
+  - name: "tap-sentistream"
+    namespace: "tap_sentistream"
+    pip_url: -e .
+    capabilities:
+    - state
+    - catalog
+    - discover
+    - about
+    - stream-maps
+    - structured-logging
+
+    settings:
+    - name: api_key
+      label: API Key
+      description: SentiStream API key, sent in the X-API-Key header
+      sensitive: true
+    - name: base_url
+      label: Base URL
+    - name: platform
+      kind: options
+      options:
+      - {label: Reddit, value: reddit}
+      - {label: X, value: x}
+      - {label: Bluesky, value: bluesky}
+      - {label: News, value: news}
+      - {label: Polymarket, value: polymarket}
+      - {label: YouTube, value: youtube}
+      - {label: All, value: all}
+    - name: window
+      kind: options
+      options:
+      - {label: 1 hour, value: 1h}
+      - {label: 4 hours, value: 4h}
+      - {label: 24 hours, value: 24h}
+    - name: asset_type
+      label: Asset Type
+    - name: symbols
+      kind: array
+
+    - name: start_date
+      kind: date_iso8601
+      label: Start Date
+      description: Initial date to start extracting data from
+
+    settings_group_validation:
+    - [api_key]
+
+    config:
+      start_date: 6 months ago
+
+  loaders:
+  - name: target-jsonl
+    variant: andyh1203
+    pip_url: target-jsonl
