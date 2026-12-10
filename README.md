@@ -16,13 +16,22 @@ Signals in the data are descriptive (bullish, bearish, neutral, hot). The API ne
 
 ## Install
 
-<!-- TODO before publishing: name the GitHub organisation and the PyPI package, then replace this text with the real install commands. Neither exists yet. -->
-
-The tap needs Python 3.10 or newer. Until it is published, install it from a local checkout:
+The tap needs Python 3.10 or newer. Install it with pipx or with uv:
 
 ```bash
-uv tool install .
+pipx install tap-sentistream
+uv tool install tap-sentistream
 ```
+
+You need only one of the two commands.
+
+To use the tap with Meltano, add it as a custom extractor:
+
+```bash
+meltano add --custom extractor tap-sentistream
+```
+
+Meltano then asks for the details of the plugin. Answer `tap_sentistream` for the namespace, `tap-sentistream` for `pip_url` and for the executable, and `state,catalog,discover,about,stream-maps,structured-logging` for the capabilities. The `meltano.yml` in this repository lists every setting of the tap. Copy its `settings` list into your own `meltano.yml`, so that `meltano config tap-sentistream set --interactive` offers them.
 
 ## Configure
 
