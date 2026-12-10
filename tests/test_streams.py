@@ -19,7 +19,7 @@ import responses
 from responses import matchers
 from responses.registries import OrderedRegistry
 
-from tap_sentistream import client
+from tap_sentistream import client, streams
 from tap_sentistream.client import SentiStreamStream
 from tap_sentistream.tap import TapSentiStream
 
@@ -191,23 +191,83 @@ def test_trending_stops_when_server_repeats_page(
     assert any("repeated" in message for message in _warnings(caplog))
 
 
-@responses.activate
-def test_trending_warns_on_empty_page_before_total(
-    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
-) -> None:
-    """An empty page while total says more ends the stream with a warning, not silently.
+def _infos(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
 
-    The live API does this past the plan's top N: offset 100 returns no rows, total stays true.
+
+# The warning the API puts on a page its top 100 cuts (tickers.ts rankingPage).
+RANKING_CUT = {"code": "plan_feature_omitted", "value": "rankingLimit:100"}
+
+
+@pytest.mark.parametrize("warnings", [[RANKING_CUT], []], ids=["stated", "not_stated"])
+@responses.activate
+def test_trending_end_of_ranking_is_info(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    warnings: list[dict[str, str]],
+) -> None:
+    """The empty page at position 100, where every plan's ranking ends, is logged at INFO.
+
+    The first page does not state the cap (its limit is not cut), so the tap still asks once more;
+    the total stays true past the cap (R6-F13).
     """
+    caplog.set_level(logging.INFO)
     page = _entries(100)
-    responses.get(TRENDING_URL, json=_page(page, 2000), match=_at_offset(0))
-    responses.get(TRENDING_URL, json=_page([], 2000), match=_at_offset(100))
+    responses.get(TRENDING_URL, json=_page(page, 4293), match=_at_offset(0))
+    responses.get(
+        TRENDING_URL, json={**_page([], 4293), "warnings": warnings}, match=_at_offset(100)
+    )
 
     records = _sync(capsys)
 
     assert len(records) == len(page)
     assert _offsets() == ["0", "100"]
-    assert any("total=2000" in message for message in _warnings(caplog))
+    assert _warnings(caplog) == []
+    assert any("The ranking ends at position 100" in message for message in _infos(caplog))
+
+
+@responses.activate
+def test_trending_warns_on_empty_page_before_cap(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty page before position 100 while total says more is still a warning.
+
+    A page size of 40 puts the second request at offset 40.
+    """
+    monkeypatch.setattr(streams, "PAGE_SIZE", 40)
+    responses.get(TRENDING_URL, json=_page(_entries(40), 200), match=_at_offset(0))
+    responses.get(TRENDING_URL, json=_page([], 200), match=_at_offset(40))
+
+    records = _sync(capsys)
+
+    assert len(records) == len(["entry"] * 40)
+    assert _offsets() == ["0", "40"]
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "offset 40" in warnings[0]
+    assert "total=200" in warnings[0]
+
+
+@responses.activate
+def test_trending_warns_on_cap_below_documented(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cap below the documented top 100, as the API's warning states it, is still a warning."""
+    cut = {"code": "plan_feature_omitted", "value": "rankingLimit:20"}
+    responses.get(
+        TRENDING_URL, json={**_page(_entries(20), 4293), "warnings": [cut]}, match=_at_offset(0)
+    )
+    responses.get(TRENDING_URL, json={**_page([], 4293), "warnings": [cut]}, match=_at_offset(100))
+
+    records = _sync(capsys)
+
+    assert len(records) == len(["entry"] * 20)
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    for part in ("offset 100", "total=4293", "rankingLimit:20"):
+        assert part in warnings[0]
 
 
 @responses.activate

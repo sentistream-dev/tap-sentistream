@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
 # The API's largest page: `limit` on rankings (which refuse `pageSize`), `pageSize` on searches.
 PAGE_SIZE = 100
+# The last position of the trending ranking on every plan (OpenAPI /tickers/trending: "top 100 on
+# every plan"). The first page does not say so, so the tap learns the end from an empty page.
+RANKING_CAP = 100
 # Each entity type names its identifier differently.
 ENTITY_ID_KEYS = ("companyId", "cryptoId", "commodityId")
 
@@ -53,12 +56,27 @@ class TotalOffsetPaginator(OffsetPaginator):
         body = response.json()
         total = body.get("total")
         if not body.get("results") and total is not None and total > self.current_value:
-            # The live API does this past the plan's top N; say so instead of ending silently.
-            self._logger.warning(
-                "Empty page at offset %d while total=%d; stopping. The plan may cap the ranking.",
-                self.current_value,
-                total,
-            )
+            # The API's plan_feature_omitted warning names the cap as rankingLimit:N.
+            caps = {
+                str(w.get("value"))
+                for w in body.get("warnings") or []
+                if isinstance(w, dict) and str(w.get("value")).startswith("rankingLimit:")
+            }
+            if self.current_value == RANKING_CAP and caps <= {f"rankingLimit:{RANKING_CAP}"}:
+                self._logger.info(
+                    "The ranking ends at position %d; the API serves no more (total=%d).",
+                    RANKING_CAP,
+                    total,
+                )
+            else:
+                self._logger.warning(
+                    "Empty page at offset %d while total=%d; stopping. The API documents a top "
+                    "%d on every plan; this answer states %s.",
+                    self.current_value,
+                    total,
+                    RANKING_CAP,
+                    ", ".join(sorted(caps)) or "no cap",
+                )
         return False
 
 
