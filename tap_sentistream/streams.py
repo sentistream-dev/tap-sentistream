@@ -104,7 +104,8 @@ class TrendingTickersStream(SentiStreamStream):
         th.Property("trendBasis", th.StringType),
         th.Property("mentions", th.IntegerType),
         th.Property("sentimentScore", th.NumberType),
-        th.Property("trendHistory", th.ArrayType(th.NumberType)),
+        # OpenAPI TrendingEntry: null for a day without rows.
+        th.Property("trendHistory", th.ArrayType(th.NumberType(nullable=True))),
         th.Property("socialDominance", th.NumberType),
         th.Property("sentimentRelative", th.NumberType),
         th.Property("attentionZ", th.NumberType),
