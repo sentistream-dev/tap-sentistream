@@ -84,9 +84,11 @@ class TapSentiStream(Tap):
         super().__init__(**kwargs)
         base_url = self.config.get("base_url", DEFAULT_URL_BASE)
         parts = urlsplit(base_url)
-        local = parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1"}
+        local = parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}
         if not (parts.scheme == "https" and parts.hostname) and not local:
-            msg = "base_url must start with https:// (http:// only for localhost or 127.0.0.1)"
+            msg = (
+                "base_url must start with https:// (http:// only for localhost, 127.0.0.1 or [::1])"
+            )
             raise ConfigValidationError(msg, errors=[f"{msg}, got {base_url}"])
 
     @override

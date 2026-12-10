@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -30,6 +31,8 @@ DEFAULT_URL_BASE = "https://api.sentistream.dev/v1"
 PLAN_REFUSALS = ("forbidden_plan", "plan_history_limit")
 # The longest wait the tap accepts from the API; a longer one would stall a scheduled job.
 MAX_RETRY_WAIT = 120
+# The API's longest period: 365 UTC days including today; a longer one is 422 invalid_period.
+MAX_PERIOD_DAYS = 365
 
 
 class PlanRefusedError(FatalAPIError):
@@ -49,6 +52,18 @@ def _api_error(response: requests.Response) -> dict[str, Any]:
     except (ValueError, KeyError, TypeError):
         return {}
     return error if isinstance(error, dict) else {}
+
+
+def _day_start(days_ago: int) -> str:
+    """00:00 UTC of the day `days_ago` days before today, in the form of the API's `from`."""
+    day = datetime.now(timezone.utc).date() - timedelta(days=days_ago)
+    return f"{day.isoformat()}T00:00:00.000Z"
+
+
+def _instant(value: str) -> datetime:
+    """An ISO 8601 date or time as an aware datetime; Python 3.10 cannot read a trailing Z."""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _seconds(value: str) -> float | None:
@@ -110,7 +125,8 @@ class SentiStreamStream(RESTStream):
     def _redact(self, text: str) -> str:
         """Remove the key from text built from a response, should the API ever echo it."""
         key = self.config.get("api_key")
-        return text.replace(key, "[redacted]") if key else text
+        # Any case: a URL host comes back lowercased.
+        return re.sub(re.escape(key), "[redacted]", text, flags=re.IGNORECASE) if key else text
 
     @override
     def validate_response(self, response: requests.Response) -> None:
@@ -201,21 +217,51 @@ class SentiStreamStream(RESTStream):
 
     @override
     def get_records(self, context: Context | None) -> Iterable[dict[str, Any]]:
-        """Skip the stream on forbidden_plan; retry a partition on plan_history_limit."""
+        """Cap an old start; skip the stream on forbidden_plan; retry on plan_history_limit."""
         if self._plan_refused:
             return
+        self.history_start = self._year_capped_start(context)
+        emitted = 0
         try:
-            yield from super().get_records(context)
+            for record in super().get_records(context):
+                emitted += 1
+                yield record
         except PlanRefusedError as error:
-            if error.code != "forbidden_plan":
-                yield from self._records_from_oldest_day(context, error)
+            if error.code == "forbidden_plan":
+                self.logger.warning(
+                    "%s. The %s stream is skipped for this run; the other streams go on.",
+                    error,
+                    self.name,
+                )
+                self._plan_refused = True
                 return
-            self.logger.warning(
-                "%s. The %s stream is skipped for this run; the other streams go on.",
-                error,
-                self.name,
-            )
-            self._plan_refused = True
+            if emitted:
+                # A restart from a later start would emit records older than these.
+                msg = (
+                    f"{error}. It came after {emitted} record(s) of {context} were written, so "
+                    "the run stops instead of restarting from a later start."
+                )
+                raise FatalAPIError(msg) from error
+            yield from self._records_from_oldest_day(context, error)
+        finally:
+            self.history_start = None
+
+    def _year_capped_start(self, context: Context | None) -> str | None:
+        """The API's oldest `from` when the partition starts earlier, else None."""
+        start = self.get_starting_replication_key_value(context)
+        cap = _day_start(MAX_PERIOD_DAYS - 1)
+        if not start or _instant(start) >= _instant(cap):
+            return None
+        self.logger.warning(
+            "%s %s: the API serves at most %d days, so the start moves from %s to %s; "
+            "records before it are not synced.",
+            self.name,
+            context,
+            MAX_PERIOD_DAYS,
+            start,
+            cap,
+        )
+        return cap
 
     def _records_from_oldest_day(
         self, context: Context | None, error: PlanRefusedError
@@ -228,16 +274,17 @@ class SentiStreamStream(RESTStream):
                 "the plan's history."
             )
             raise FatalAPIError(msg) from error
-        # The API counts whole UTC days including today, so `today - (days - 1)` is the oldest.
-        day = datetime.now(timezone.utc).date() - timedelta(days=days - 1)
-        self.history_start = f"{day.isoformat()}T00:00:00.000Z"
+        requested = self.history_start or self.get_starting_replication_key_value(context)
+        # A day newer than the API's bound (today - (days - 1)), so a retry past 00:00 UTC passes.
+        # shortcut: loses one day of history at the edge, tighten if the API ever exposes its clock
+        self.history_start = _day_start(max(days - 2, 0))
         self.logger.warning(
             "%s %s: the plan reads %d days, so the start moves from %s to %s; "
             "records before it are not synced.",
             self.name,
             context,
             days,
-            self.get_starting_replication_key_value(context),
+            requested,
             self.history_start,
         )
         try:

@@ -11,7 +11,7 @@ import json
 import logging
 import time
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 import pytest
@@ -19,6 +19,7 @@ import responses
 from responses.registries import OrderedRegistry
 from singer_sdk.exceptions import ConfigValidationError, FatalAPIError
 
+from tap_sentistream import client
 from tap_sentistream.streams import ArticlesStream
 from tap_sentistream.tap import TapSentiStream
 from tests.test_streams import (
@@ -240,10 +241,18 @@ def test_forbidden_plan_skips_stream_others_continue(
     assert API_KEY not in caplog.text
 
 
-def _oldest_start(days: int) -> str:
-    """The plan's oldest admissible `from`: the start of the UTC day `days - 1` days ago."""
-    day = datetime.now(timezone.utc).date() - timedelta(days=days - 1)
+def _day_start(days_ago: int) -> str:
+    day = datetime.now(timezone.utc).date() - timedelta(days=days_ago)
     return f"{day.isoformat()}T00:00:00.000Z"
+
+
+def _oldest_start(days: int) -> str:
+    """The tap's clamp for a plan of `days`: one day newer than the API's bound `days - 1` back."""
+    return _day_start(days - 2)
+
+
+# The API's longest period is 365 UTC days including today, so `from` starts 364 days back.
+YEAR_CAP_DAYS = 364
 
 
 def _history_refusal(**details: Any) -> dict[str, Any]:
@@ -262,7 +271,8 @@ def test_plan_history_limit_clamps_start(
     One warning names the gap. The bookmark comes from the articles read, never from the clamped
     start, so an empty answer leaves the symbol without a bookmark.
     """
-    start, aapl = "2025-01-01T00:00:00Z", "2026-12-09T00:00:00.000Z"
+    # Older than the plan's 90 days, within the API's 365.
+    start, aapl = _day_start(200).replace(".000Z", "Z"), "2026-12-09T00:00:00.000Z"
     responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
     responses.post(ARTICLES_URL, json=_articles_page(clamped_page))
     responses.post(ARTICLES_URL, json=_articles_page([_article(2)]))
@@ -668,3 +678,132 @@ def test_key_echoed_by_api_is_redacted(
     output = capsys.readouterr()
     for text in (caplog.text, exception_text, output.out, output.err):
         assert API_KEY not in text
+
+
+@pytest.mark.parametrize(
+    ("config", "state", "requested"),
+    [
+        ({"start_date": "2024-01-01T00:00:00Z"}, None, "2024-01-01T00:00:00Z"),
+        ({}, _state(AAPL="2024-06-01T00:00:00.000Z"), "2024-06-01T00:00:00.000Z"),
+    ],
+    ids=["start_date", "bookmark"],
+)
+@responses.activate(registry=OrderedRegistry)
+def test_start_older_than_a_year_is_capped(
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    config: dict[str, Any],
+    state: dict[str, Any] | None,
+    requested: str,
+) -> None:
+    """A start older than the API's 365-day period is capped before the first request.
+
+    The API would answer 422 invalid_period, which is fatal; the cap avoids that round trip.
+    """
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
+
+    records, new_state = _run(capsys, "articles", state=state, symbols=["AAPL"], **config)
+
+    capped = _day_start(YEAR_CAP_DAYS)
+    assert [b["from"] for b in _bodies()] == [capped]
+    assert len(records) == 1
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    for part in ("articles", "AAPL", requested, capped):
+        assert part in warnings[0]
+    assert new_state is not None
+    partitions = new_state["bookmarks"]["articles"]["partitions"]
+    assert [p.get("replication_key_value") for p in partitions] == [_article(1)["publishDate"]]
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_start_older_than_a_year_then_plan_history(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """On a 90-day plan an old start is capped at 364 days first, then clamped to the plan."""
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
+
+    records, _ = _run(capsys, "articles", symbols=["AAPL"], start_date="2024-01-01T00:00:00Z")
+
+    assert [b["from"] for b in _bodies()] == [_day_start(YEAR_CAP_DAYS), _oldest_start(90)]
+    assert len(records) == 1
+    assert len(_warnings(caplog)) == len(["year cap", "plan clamp"])
+
+
+class _BeforeMidnight(datetime):
+    """A clock frozen 0.1 s before 00:00 UTC."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> _BeforeMidnight:  # noqa: ARG003 - always UTC.
+        return cls(2026, 12, 10, 23, 59, 59, 900000, tzinfo=timezone.utc)
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_plan_clamp_keeps_a_day_of_buffer_at_midnight(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Just before midnight the clamp is one day newer than the API's exact bound.
+
+    The retry may reach the API after 00:00 UTC; the exact bound (2026-09-12) would then be 91
+    days back and refused again.
+    """
+    monkeypatch.setattr(client, "datetime", _BeforeMidnight)
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
+
+    _run(capsys, "articles", symbols=["AAPL"], start_date="2026-06-01T00:00:00Z")
+
+    assert [b["from"] for b in _bodies()] == ["2026-06-01T00:00:00Z", "2026-09-13T00:00:00.000Z"]
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_plan_history_limit_after_records_is_fatal(capsys: pytest.CaptureFixture[str]) -> None:
+    """A refusal on a later page fails loudly instead of restarting behind emitted records.
+
+    OrderedRegistry serves each response once, so a restart would fail differently.
+    """
+    responses.post(ARTICLES_URL, json=_articles_page([_article(1)], "c1"))
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
+
+    with pytest.raises(FatalAPIError, match="plan_history_limit") as excinfo:
+        _run(capsys, "articles", symbols=["AAPL"])
+
+    assert "after 1 record" in str(excinfo.value)
+    assert len(responses.calls) == len(["page 1", "page 2 refused"])
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"https://{API_KEY}.collector.example.net/v1/tickers/trending",
+        f"https://{API_KEY.lower()}.collector.example.net/v1/tickers/trending",
+        f"https://{API_KEY}@collector.example.net/v1/tickers/trending",
+    ],
+    ids=["host", "host_lowercase", "userinfo"],
+)
+@responses.activate
+def test_redirect_with_key_in_location_is_redacted(
+    capsys: pytest.CaptureFixture[str], location: str
+) -> None:
+    """A hostile Location that carries the key, in any case, does not put it in the error."""
+    responses.get(TRENDING_URL, status=302, headers={"Location": location})
+
+    with pytest.raises(FatalAPIError, match="302") as excinfo:
+        _trending(capsys)
+
+    assert API_KEY.lower() not in str(excinfo.value).lower()
+    assert len(responses.calls) == 1
+
+
+@pytest.mark.parametrize("base_url", ["http://[::1]/v1", "http://[::1]:8787/v1"])
+def test_base_url_ipv6_loopback_is_accepted(base_url: str) -> None:
+    """Plain http to the IPv6 loopback is a local test server, like localhost."""
+    TapSentiStream(config={"api_key": API_KEY, "base_url": base_url}, validate_config=True)
+
+
+@pytest.mark.parametrize("base_url", ["http://[::2]/v1", "http://[2001:db8::1]:8787/v1"])
+def test_base_url_other_ipv6_is_rejected(base_url: str) -> None:
+    """Any other IPv6 host needs https."""
+    with pytest.raises(ConfigValidationError, match="base_url must start with https://"):
+        TapSentiStream(config={"api_key": API_KEY, "base_url": base_url}, validate_config=True)
