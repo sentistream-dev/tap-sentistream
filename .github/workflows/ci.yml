@@ -3,6 +3,7 @@ name: CI
 # CI minutes are limited: skip drafts and docs-only changes, cancel superseded runs,
 # no live API tests, no schedule, no coverage upload.
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths-ignore: ["**.md", "docs/**", "LICENSE", ".github/workflows/release.yml"]
