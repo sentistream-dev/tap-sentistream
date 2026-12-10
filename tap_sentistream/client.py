@@ -61,8 +61,13 @@ def _day_start(days_ago: int) -> str:
 
 
 def _instant(value: str) -> datetime:
-    """An ISO 8601 date or time as an aware datetime; Python 3.10 cannot read a trailing Z."""
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    """An ISO 8601 date or time as an aware datetime.
+
+    Python 3.10's fromisoformat reads no trailing Z and only 3 or 6 fraction digits; the API
+    accepts 1 to 3, so the fraction is padded to 6.
+    """
+    text = re.sub(r"\.(\d{1,6})", lambda m: "." + m.group(1).ljust(6, "0"), value)
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
@@ -220,8 +225,11 @@ class SentiStreamStream(RESTStream):
         """Cap an old start; skip the stream on forbidden_plan; retry on plan_history_limit."""
         if self._plan_refused:
             return
-        self.history_start = self._year_capped_start(context)
+        requested = self.get_starting_replication_key_value(context)
+        capped = self._year_capped_start(requested)
+        self.history_start = capped
         emitted = 0
+        clamped = False
         try:
             for record in super().get_records(context):
                 emitted += 1
@@ -242,29 +250,42 @@ class SentiStreamStream(RESTStream):
                     "the run stops instead of restarting from a later start."
                 )
                 raise FatalAPIError(msg) from error
-            yield from self._records_from_oldest_day(context, error)
+            # A start beyond the plan asks twice on every run (the 403, then the clamp); the
+            # clamp's warning also names the cap, so each partition warns once per run.
+            clamped = True
+            yield from self._records_from_oldest_day(context, error, requested)
         finally:
             self.history_start = None
+            if capped and not clamped:
+                self._warn_start_moved(
+                    context, requested, capped, f"the API serves at most {MAX_PERIOD_DAYS} days"
+                )
 
-    def _year_capped_start(self, context: Context | None) -> str | None:
-        """The API's oldest `from` when the partition starts earlier, else None."""
-        start = self.get_starting_replication_key_value(context)
-        cap = _day_start(MAX_PERIOD_DAYS - 1)
-        if not start or _instant(start) >= _instant(cap):
-            return None
+    def _warn_start_moved(
+        self, context: Context | None, requested: str | None, start: str, reason: str
+    ) -> None:
         self.logger.warning(
-            "%s %s: the API serves at most %d days, so the start moves from %s to %s; "
-            "records before it are not synced.",
+            "%s %s: %s, so the start moves from %s to %s; records before it are not synced.",
             self.name,
             context,
-            MAX_PERIOD_DAYS,
+            reason,
+            requested,
             start,
-            cap,
         )
+
+    @staticmethod
+    def _year_capped_start(start: str | None) -> str | None:
+        """The capped `from` when `start` is older than it, else None."""
+        # The API counts the period again on every page, so a run that crosses 00:00 UTC would
+        # reach 366 days at the exact bound (today - 364); the cap keeps a buffer day.
+        # shortcut: loses one day of history at the edge, tighten if the API ever exposes its clock
+        cap = _day_start(MAX_PERIOD_DAYS - 2)
+        if not start or _instant(start) >= _instant(cap):
+            return None
         return cap
 
     def _records_from_oldest_day(
-        self, context: Context | None, error: PlanRefusedError
+        self, context: Context | None, error: PlanRefusedError, requested: str | None
     ) -> Iterable[dict[str, Any]]:
         """Retry once from the oldest day the plan reads; fail if that is unknown or refused."""
         days = error.details.get("maxLookbackDays")
@@ -274,18 +295,15 @@ class SentiStreamStream(RESTStream):
                 "the plan's history."
             )
             raise FatalAPIError(msg) from error
-        requested = self.history_start or self.get_starting_replication_key_value(context)
-        # A day newer than the API's bound (today - (days - 1)), so a retry past 00:00 UTC passes.
+        # A day newer than the API's bound (today - (days - 1)), so a retry past 00:00 UTC passes;
+        # for a 1-day plan that would be tomorrow, so it gets the exact bound (today) instead.
         # shortcut: loses one day of history at the edge, tighten if the API ever exposes its clock
-        self.history_start = _day_start(max(days - 2, 0))
-        self.logger.warning(
-            "%s %s: the plan reads %d days, so the start moves from %s to %s; "
-            "records before it are not synced.",
-            self.name,
+        self.history_start = _day_start(days - 2 if days > 1 else 0)
+        self._warn_start_moved(
             context,
-            days,
             requested,
             self.history_start,
+            f"the plan reads {days} days (the API at most {MAX_PERIOD_DAYS})",
         )
         try:
             yield from super().get_records(context)

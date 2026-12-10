@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
@@ -18,6 +19,7 @@ import responses
 from responses import matchers
 from responses.registries import OrderedRegistry
 
+from tap_sentistream import client
 from tap_sentistream.client import SentiStreamStream
 from tap_sentistream.tap import TapSentiStream
 
@@ -256,6 +258,12 @@ def test_market_empty_markets(
     assert _warnings(caplog) == []
 
 
+def _hours_ago(hours: int) -> str:
+    """A whole hour before the tap's clock, so a bookmark or start never ages past the API's cap."""
+    at = client.datetime.now(timezone.utc) - timedelta(hours=hours)
+    return at.strftime("%Y-%m-%dT%H:00:00.000Z")
+
+
 def _article(i: int, publish_date: str | None = None) -> dict[str, Any]:
     """The fixture's first article with its own id and, oldest first, its own publishDate."""
     article = copy.deepcopy(ARTICLES["articles"][0])
@@ -360,9 +368,12 @@ def test_articles_incremental_state(capsys: pytest.CaptureFixture[str]) -> None:
 
     Run 2 gets no article, and its bookmark stays put instead of falling back to start_date.
     """
-    start = "2026-12-01T00:00:00Z"
-    newest = ARTICLES["articles"][-1]["publishDate"]
-    responses.post(ARTICLES_URL, json=ARTICLES)
+    start = _hours_ago(48)
+    page = copy.deepcopy(ARTICLES)
+    for hours, article in zip([3, 2, 1], page["articles"], strict=True):
+        article["publishDate"] = _hours_ago(hours)
+    newest = page["articles"][-1]["publishDate"]
+    responses.post(ARTICLES_URL, json=page)
     responses.post(ARTICLES_URL, json=_articles_page([]))
 
     _, first = _run(capsys, "articles", symbols=["AAPL"], start_date=start)
@@ -390,8 +401,7 @@ def test_articles_empty_results(
 @responses.activate(registry=OrderedRegistry)
 def test_articles_symbols_keep_separate_state(capsys: pytest.CaptureFixture[str]) -> None:
     """Each symbol starts at its own bookmark and moves only its own."""
-    aapl, sap = "2026-12-09T10:00:00.000Z", "2026-12-08T10:00:00.000Z"
-    newer = "2026-12-09T12:00:00.000Z"
+    aapl, sap, newer = _hours_ago(4), _hours_ago(28), _hours_ago(2)
     responses.post(ARTICLES_URL, json=_articles_page([_article(0, newer)]))
     responses.post(ARTICLES_URL, json=_articles_page([]))
 

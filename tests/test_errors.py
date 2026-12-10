@@ -12,7 +12,7 @@ import logging
 import time
 import traceback
 from datetime import datetime, timedelta, timezone, tzinfo
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import responses
@@ -35,12 +35,16 @@ from tests.test_streams import (
     _at_offset,
     _bodies,
     _entries,
+    _hours_ago,
     _offsets,
     _page,
     _run,
     _state,
     _warnings,
 )
+
+if TYPE_CHECKING:
+    import requests
 
 MONTH_RESET = "2027-01-04T09:30:00.000Z"
 MAX_TRIES = 5
@@ -242,7 +246,7 @@ def test_forbidden_plan_skips_stream_others_continue(
 
 
 def _day_start(days_ago: int) -> str:
-    day = datetime.now(timezone.utc).date() - timedelta(days=days_ago)
+    day = client.datetime.now(timezone.utc).date() - timedelta(days=days_ago)
     return f"{day.isoformat()}T00:00:00.000Z"
 
 
@@ -251,8 +255,9 @@ def _oldest_start(days: int) -> str:
     return _day_start(days - 2)
 
 
-# The API's longest period is 365 UTC days including today, so `from` starts 364 days back.
-YEAR_CAP_DAYS = 364
+# The API allows 365 UTC days including today (364 back); the tap keeps a buffer day, as the API
+# counts again on every page.
+YEAR_CAP_DAYS = 363
 
 
 def _history_refusal(**details: Any) -> dict[str, Any]:
@@ -272,10 +277,11 @@ def test_plan_history_limit_clamps_start(
     start, so an empty answer leaves the symbol without a bookmark.
     """
     # Older than the plan's 90 days, within the API's 365.
-    start, aapl = _day_start(200).replace(".000Z", "Z"), "2026-12-09T00:00:00.000Z"
+    start, aapl = _day_start(200).replace(".000Z", "Z"), _hours_ago(24)
+    aapl_article = _article(2, _hours_ago(1))
     responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
     responses.post(ARTICLES_URL, json=_articles_page(clamped_page))
-    responses.post(ARTICLES_URL, json=_articles_page([_article(2)]))
+    responses.post(ARTICLES_URL, json=_articles_page([aapl_article]))
 
     records, state = _run(
         capsys, "articles", state=_state(AAPL=aapl), symbols=["SAP.DE", "AAPL"], start_date=start
@@ -295,7 +301,7 @@ def test_plan_history_limit_clamps_start(
     assert state is not None
     partitions = state["bookmarks"]["articles"]["partitions"]
     bookmarks = {p["context"]["symbol"]: p.get("replication_key_value") for p in partitions}
-    assert bookmarks["AAPL"] == _article(2)["publishDate"]
+    assert bookmarks["AAPL"] == aapl_article["publishDate"]
     assert bookmarks.get("SAP.DE") == (clamped_page[0]["publishDate"] if clamped_page else None)
 
 
@@ -720,7 +726,10 @@ def test_start_older_than_a_year_is_capped(
 def test_start_older_than_a_year_then_plan_history(
     capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """On a 90-day plan an old start is capped at 364 days first, then clamped to the plan."""
+    """On a 90-day plan an old start is capped first, then clamped to the plan, in one warning.
+
+    Each run asks once with the capped start and once more after the 403.
+    """
     responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=90))
     responses.post(ARTICLES_URL, json=_articles_page([_article(1)]))
 
@@ -728,7 +737,10 @@ def test_start_older_than_a_year_then_plan_history(
 
     assert [b["from"] for b in _bodies()] == [_day_start(YEAR_CAP_DAYS), _oldest_start(90)]
     assert len(records) == 1
-    assert len(_warnings(caplog)) == len(["year cap", "plan clamp"])
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    for part in ("articles", "AAPL", "2024-01-01T00:00:00Z", _oldest_start(90), "365"):
+        assert part in warnings[0]
 
 
 class _BeforeMidnight(datetime):
@@ -807,3 +819,112 @@ def test_base_url_other_ipv6_is_rejected(base_url: str) -> None:
     """Any other IPv6 host needs https."""
     with pytest.raises(ConfigValidationError, match="base_url must start with https://"):
         TapSentiStream(config={"api_key": API_KEY, "base_url": base_url}, validate_config=True)
+
+
+def _period_days(start: str, now: datetime) -> int:
+    """The API's daysTouched: UTC days from `from` to the day of `now - 1 ms`, both included."""
+    first = datetime.fromisoformat(start.replace("Z", "+00:00")).date()
+    return ((now - timedelta(milliseconds=1)).date() - first).days + 1
+
+
+def _lookback_days(start: str, now: datetime) -> int:
+    """The API's plan check: UTC days from `from` to today, both included."""
+    return (now.date() - datetime.fromisoformat(start.replace("Z", "+00:00")).date()).days + 1
+
+
+# The API's MAX_PERIOD_DAYS.
+API_MAX_PERIOD_DAYS = 365
+
+
+@responses.activate
+def test_capped_start_survives_midnight_between_pages(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that crosses 00:00 UTC between pages keeps its `from`, and the API counts again.
+
+    The mock checks the period on every page, as the API does, against the same moving clock.
+    """
+    clock = {"at": datetime(2026, 12, 10, 23, 59, 59, tzinfo=timezone.utc)}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Clock:  # noqa: ARG003 - always UTC.
+            return cls.combine(clock["at"].date(), clock["at"].timetz())
+
+    monkeypatch.setattr(client, "datetime", Clock)
+    pages = [_articles_page([_article(1)], "c1"), _articles_page([_article(2)])]
+
+    def api(request: requests.PreparedRequest) -> tuple[int, dict[str, str], str]:
+        body = json.loads(cast("bytes", request.body))
+        if _period_days(body["from"], clock["at"]) > API_MAX_PERIOD_DAYS:
+            return 422, {}, json.dumps(_error("invalid_period", "the period must not exceed 365"))
+        # The next page arrives after midnight.
+        clock["at"] = datetime(2026, 12, 11, 0, 0, 1, tzinfo=timezone.utc)
+        return 200, {}, json.dumps(pages.pop(0))
+
+    responses.add_callback(responses.POST, ARTICLES_URL, callback=api)
+
+    records, _ = _run(capsys, "articles", symbols=["AAPL"], start_date="2024-01-01T00:00:00Z")
+
+    assert len(records) == len(["page 1", "page 2"])
+    assert [b["from"] for b in _bodies()] == ["2025-12-12T00:00:00.000Z"] * 2
+
+
+@pytest.mark.parametrize("days", [1, 2, 3])
+@responses.activate(registry=OrderedRegistry)
+def test_plan_clamp_against_api_bound(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, days: int
+) -> None:
+    """The clamp passes the API's plan check, and for N >= 2 still passes after midnight.
+
+    The API's oldest start is today - (N - 1). For N >= 2 the tap starts one day newer; for N = 1
+    that would be tomorrow, so it uses the exact bound.
+    """
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+    class Noon(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Noon:  # noqa: ARG003 - always UTC.
+            return cls.combine(now.date(), now.timetz())
+
+    monkeypatch.setattr(client, "datetime", Noon)
+    responses.post(ARTICLES_URL, status=403, json=_history_refusal(maxLookbackDays=days))
+    responses.post(ARTICLES_URL, json=_articles_page([]))
+
+    _run(capsys, "articles", symbols=["AAPL"], start_date="2026-06-01T00:00:00Z")
+
+    clamp = _bodies()[1]["from"]
+    bound = now.date() - timedelta(days=days - 1)
+    expected = bound if days == 1 else bound + timedelta(days=1)
+    assert clamp == f"{expected.isoformat()}T00:00:00.000Z"
+    assert _lookback_days(clamp, now) <= days
+    if days > 1:
+        assert _lookback_days(clamp, now + timedelta(days=1)) <= days
+
+
+@pytest.mark.parametrize(
+    ("value", "microsecond"),
+    [
+        ("2025-01-01T00:00:00.5Z", 500000),
+        ("2025-01-01T00:00:00.05Z", 50000),
+        ("2025-01-01T00:00:00.123Z", 123000),
+        ("2025-01-01T00:00:00Z", 0),
+    ],
+)
+def test_instant_reads_short_fractions(value: str, microsecond: int) -> None:
+    """The API accepts 1 to 3 fraction digits; Python 3.10's fromisoformat reads only 3 or 6."""
+    expected = datetime(2025, 1, 1, 0, 0, 0, microsecond, tzinfo=timezone.utc)
+    assert client._instant(value) == expected  # noqa: SLF001 - the parser on its own.
+
+
+@responses.activate(registry=OrderedRegistry)
+def test_start_at_the_exact_api_bound_is_capped(capsys: pytest.CaptureFixture[str]) -> None:
+    """A start at today - 364 is inside the API's limit but past the buffer day, so it is capped.
+
+    The cap decides by the same value it sends, so no start between the two bounds slips through.
+    """
+    responses.post(ARTICLES_URL, json=_articles_page([]))
+
+    _run(capsys, "articles", symbols=["AAPL"], start_date=_day_start(YEAR_CAP_DAYS + 1))
+
+    assert [b["from"] for b in _bodies()] == [_day_start(YEAR_CAP_DAYS)]
