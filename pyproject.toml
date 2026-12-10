@@ -10,7 +10,7 @@ name = "tap-sentistream"
 version = "0.1.0"
 description = "Singer tap for SentiStream, built with the Meltano Singer SDK."
 readme = "README.md"
-authors = [{ name = "Tobias Fladung", email = "info@sentistream.dev" }]
+authors = [{ name = "SentiStream", email = "info@sentistream.dev" }]
 keywords = [
     "ELT",
     "Meltano",
