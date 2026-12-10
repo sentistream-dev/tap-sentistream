@@ -31,7 +31,7 @@ To use the tap with Meltano, add it as a custom extractor:
 meltano add --custom extractor tap-sentistream
 ```
 
-Meltano then asks for the details of the plugin. Answer `tap_sentistream` for the namespace, `tap-sentistream` for `pip_url` and for the executable, and `state,catalog,discover,about,stream-maps,structured-logging` for the capabilities. The `meltano.yml` in this repository lists every setting of the tap. Copy its `settings` list into your own `meltano.yml`, so that `meltano config tap-sentistream set --interactive` offers them.
+Meltano then asks for the details of the plugin. Answer `tap_sentistream` for the namespace, `tap-sentistream` for `pip_url` and for the executable, and `state,catalog,discover,about,stream-maps,structured-logging` for the capabilities. The [`meltano.yml`](https://github.com/sentistream-dev/tap-sentistream/blob/main/meltano.yml) in this repository lists every setting of the tap. Copy its `settings` list into your own `meltano.yml`, so that `meltano config tap-sentistream set --interactive` offers them.
 
 ## Configure
 

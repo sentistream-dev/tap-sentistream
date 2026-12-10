@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build:
+    if: '!github.event.release.prerelease'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -19,6 +20,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.13"
+          enable-cache: false
       - name: Check that the tag matches the version in pyproject.toml
         env:
           TAG: ${{ github.event.release.tag_name }}
