@@ -1,129 +1,86 @@
 # tap-sentistream
 
-`tap-sentistream` is a Singer tap for SentiStream.
+A [Singer](https://www.singer.io) tap for the SentiStream API, built with the [Meltano Tap SDK](https://sdk.meltano.com). It reads financial news and social sentiment into any Singer target.
 
-Built with the [Meltano Tap SDK](https://sdk.meltano.com) for Singer Taps.
+## Streams
 
-<!--
+| Stream | Endpoint | What you get | Sync |
+|---|---|---|---|
+| `trending_tickers` | `GET /tickers/trending` | The entities with the most buzz: buzz score, sentiment, trend, mentions | Full snapshot per run, top 100 only |
+| `market_sentiment` | `GET /market/sentiment` | The sentiment of the whole market, one record per platform | Full snapshot per run |
+| `articles` | `POST /articles/search` | News articles for each symbol in `symbols`, with sentiment and the companies they mention | Incremental on `publishDate`, one bookmark per symbol |
 
-Developer TODO: Update the below as needed to correctly describe the install procedure. For instance, if you do not have a PyPI repo, or if you want users to directly install from your git repo, you can modify this step as appropriate.
+The two snapshot streams add new rows on every run. They never update old ones, because the primary key contains the time of the run (`trending_tickers`) or the end of the period (`market_sentiment`).
 
-## Installation
+Signals in the data are descriptive (bullish, bearish, neutral, hot). The API never returns buy, sell or hold recommendations.
 
-Install from PyPI:
+## Install
 
-```bash
-uv tool install tap-sentistream
-```
+<!-- TODO before publishing: name the GitHub organisation and the PyPI package, then replace this text with the real install commands. Neither exists yet. -->
 
-Install from GitHub:
-
-```bash
-uv tool install git+https://github.com/ORG_NAME/tap-sentistream.git@main
-```
-
--->
-
-## Configuration
-
-### Accepted Config Options
-
-<!--
-Developer TODO: Provide a list of config options accepted by the tap.
-
-This section can be created by copy-pasting the CLI output from:
-
-```
-tap-sentistream --about --format=markdown
-```
--->
-
-A full list of supported settings and capabilities for this
-tap is available by running:
+The tap needs Python 3.10 or newer. Until it is published, install it from a local checkout:
 
 ```bash
-tap-sentistream --about
+uv tool install .
 ```
 
-### Configure using environment variables
+## Configure
 
-This Singer tap will automatically import any environment variables within the working directory's
-`.env` if the `--config=ENV` is provided, such that config values will be considered if a matching
-environment variable is set either in the terminal context or in the `.env` file.
+Create an API key on your SentiStream account page. It looks like `LSP-` followed by an upper-case UUID, and the page shows it once.
 
-### Source Authentication and Authorization
+| Setting | Default | Meaning |
+|---|---|---|
+| `api_key` | none, required | Your API key. It is sent in the `X-API-Key` header and nowhere else. Environment variable: `TAP_SENTISTREAM_API_KEY`. |
+| `base_url` | `https://api.sentistream.dev/v1` | The API root. It must start with `https://`. Plain `http://` works only for `localhost`, `127.0.0.1` and `[::1]`. |
+| `platform` | `all` | One of `reddit`, `x`, `bluesky`, `news`, `polymarket`, `youtube`, `all`. Used by `trending_tickers` and `market_sentiment`. |
+| `window` | `24h` | `1h`, `4h` or `24h`. Used by `trending_tickers` and `market_sentiment`. |
+| `asset_type` | `stock,etf` | A comma-separated list of `stock`, `etf`, `crypto` and `commodity`. Used by `trending_tickers` and `market_sentiment`. |
+| `symbols` | none | The symbols for the `articles` stream, for example `["AAPL", "SAP.DE"]`. Without symbols the stream reads nothing and logs one warning. |
+| `start_date` | none | The earliest `publishDate` for the `articles` stream, as an ISO 8601 timestamp. |
 
-<!--
-Developer TODO: If your tap requires special access on the source system, or any special authentication requirements, provide those here.
--->
-
-## Usage
-
-You can easily run `tap-sentistream` by itself or in a pipeline using [Meltano](https://meltano.com/).
-
-### Executing the Tap Directly
+With Meltano:
 
 ```bash
-tap-sentistream --version
-tap-sentistream --help
-tap-sentistream --config CONFIG --discover > ./catalog.json
-```
-
-## Developer Resources
-
-Follow these instructions to contribute to this project.
-
-### Initialize your Development Environment
-
-Prerequisites:
-
-- Python 3.10+
-- [uv](https://docs.astral.sh/uv/)
-
-```bash
-uv sync
-```
-
-### Create and Run Tests
-
-Create tests within the `tests` subfolder and
-then run:
-
-```bash
-uv run pytest
-```
-
-You can also test the `tap-sentistream` CLI interface directly using `uv run`:
-
-```bash
-uv run tap-sentistream --help
-```
-
-### Testing with [Meltano](https://www.meltano.com)
-
-_**Note:** This tap will work in any Singer environment and does not require Meltano.
-Examples here are for convenience and to streamline end-to-end orchestration scenarios._
-
-<!--
-Developer TODO:
-Your project comes with a custom `meltano.yml` project file already created. Open the `meltano.yml` and follow any "TODO" items listed in
-the file.
--->
-
-Use Meltano to run an EL pipeline:
-
-```bash
-# Install meltano
-uv tool install meltano
-
-# Test invocation
-meltano invoke tap-sentistream --version
-
-# Run a test EL pipeline
+meltano config tap-sentistream set --interactive
+meltano config tap-sentistream test
 meltano run tap-sentistream target-jsonl
 ```
 
-### SDK Dev Guide
+To see every setting and capability, run `tap-sentistream --about`.
 
-See the [dev guide](https://sdk.meltano.com/en/latest/dev_guide.html) for more instructions on how to use the SDK to
-develop your own taps and targets.
+## Good to know
+
+### Symbols
+
+`ticker:SAP` matches every company with that symbol. For a stock outside the US, add the exchange, as in `SAP.DE`.
+
+### The first run of `articles`
+
+Without `start_date` or a bookmark the API returns the last 7 days. The API refuses periods over 365 days, so the tap cuts an older start to 363 days and logs a warning. If your plan has less history, the tap asks once more from the oldest day the plan allows, and warns again. If that fails too, the run stops with an error.
+
+### Limits
+
+Every request counts against your plan's monthly quota. On a `429` the tap waits as the API asks, at most 120 seconds, and gives up after five tries. When the monthly quota is used up, it stops at once and says when the quota resets. If your plan doesn't include a feature (`forbidden_plan`), the tap skips that stream, logs a warning, and carries on with the others.
+
+### Your key
+
+The tap doesn't follow redirects, refuses a `base_url` without `https://`, and removes the key from any error message that echoes it.
+
+## Terms of use
+
+Commercial use of the data is allowed only on the plans that include it, according to the pricing page. You may not resell the data as a data product or pass the API through. If you show headlines to others, name the source and link to it: every article has `source` and `link` fields. Read the SentiStream terms of use before you build on the data.
+
+## Development
+
+```bash
+uv sync --all-groups
+uv run pytest
+uv run ruff check .
+uv run mypy .
+```
+
+The tests use mocked responses and need no key. `uv run pytest --clock 2028-06-01T00:00:00Z` runs them with the clock set to another day.
+
+## License
+
+Apache-2.0. See `LICENSE`.
