@@ -145,3 +145,62 @@ class TrendingTickersStream(SentiStreamStream):
         row["window"] = self.config["window"]
         row["fetchedAt"] = self.fetched_at
         return row
+
+
+class MarketSentimentStream(SentiStreamStream):
+    """One market per platform from GET /market/sentiment, a full snapshot per run."""
+
+    name = "market_sentiment"
+    path = "/market/sentiment"
+    records_jsonpath = "$.markets[*]"
+    primary_keys = ("platform", "period_from", "period_to")
+    replication_key = None
+
+    schema = th.PropertiesList(
+        th.Property("platform", th.StringType, required=True),
+        th.Property("period_from", th.StringType, required=True),
+        th.Property("period_to", th.StringType, required=True),
+        th.Property("period", th.ObjectType()),
+        th.Property("marketBuzz", th.NumberType),
+        th.Property("trend", th.StringType),
+        th.Property("activityIndex", th.NumberType),
+        th.Property("activeEntities", th.IntegerType),
+        th.Property("sentimentScore", th.NumberType),
+        th.Property("bullishPct", th.NumberType),
+        th.Property("bearishPct", th.NumberType),
+        th.Property("history", th.ArrayType(th.ObjectType())),
+        th.Property("drivers", th.ArrayType(th.ObjectType())),
+        th.Property("dataQuality", th.ObjectType()),
+        th.Property("mentions", th.IntegerType),
+        th.Property("positiveCount", th.IntegerType),
+        th.Property("negativeCount", th.IntegerType),
+        th.Property("neutralCount", th.IntegerType),
+        th.Property("marketCount", th.IntegerType),
+        th.Property("openMarketCount", th.IntegerType),
+        th.Property("totalLiquidity", th.NumberType),
+        th.Property("tradeCount", th.IntegerType),
+        th.Property("uniqueTraders", th.IntegerType),
+        th.Property("uniquePosts", th.IntegerType),
+        th.Property("uniqueSources", th.IntegerType),
+        th.Property("uniqueAuthors", th.IntegerType),
+        th.Property("totalUpvotes", th.IntegerType),
+    ).to_dict()
+
+    @override
+    def get_url_params(
+        self, context: Context | None, next_page_token: Any | None
+    ) -> dict[str, Any]:
+        return {
+            "platform": self.config["platform"],
+            "window": self.config["window"],
+            "assetType": self.config["asset_type"],
+            # A string: requests would send the bool as "True", which the API refuses.
+            "clamp": "true",
+        }
+
+    @override
+    def post_process(self, row: Record, context: Context | None = None) -> Record | None:
+        period = row.get("period") or {}
+        row["period_from"] = period.get("from")
+        row["period_to"] = period.get("to")
+        return row

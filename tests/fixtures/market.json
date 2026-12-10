@@ -1,0 +1,100 @@
+{
+  "markets": [
+    {
+      "platform": "reddit",
+      "period": {
+        "from": "2026-12-09T12:00:00.000Z",
+        "to": "2026-12-10T12:00:00.000Z",
+        "days": 1,
+        "window": "24h",
+        "isLive": true
+      },
+      "marketBuzz": 61.4,
+      "trend": "rising",
+      "activityIndex": 1843.5,
+      "activeEntities": 412,
+      "sentimentScore": 0.18,
+      "bullishPct": 0.41,
+      "bearishPct": 0.19,
+      "history": [
+        {
+          "date": "2026-12-08",
+          "marketBuzz": 55.2,
+          "sentimentScore": 0.12,
+          "bullishPct": 0.38,
+          "bearishPct": 0.21
+        },
+        {
+          "date": "2026-12-09",
+          "marketBuzz": 58.9,
+          "sentimentScore": 0.15,
+          "bullishPct": 0.4,
+          "bearishPct": 0.2
+        }
+      ],
+      "drivers": [
+        {
+          "entity": {
+            "companyId": "cmp_0001",
+            "symbol": "EXMP",
+            "name": "Example Corp"
+          },
+          "contribution": 0.12,
+          "buzzScore": 88.1,
+          "mentions": 950,
+          "sentimentScore": 0.31
+        }
+      ],
+      "dataQuality": {
+        "thinData": false,
+        "warnings": []
+      },
+      "mentions": 12873,
+      "positiveCount": 5120,
+      "negativeCount": 2410,
+      "neutralCount": 5343,
+      "uniquePosts": 9021,
+      "uniqueSources": 74,
+      "uniqueAuthors": 6110,
+      "totalUpvotes": 184220
+    },
+    {
+      "platform": "news",
+      "period": {
+        "from": "2026-12-09T12:00:00.000Z",
+        "to": "2026-12-10T12:00:00.000Z",
+        "days": 1,
+        "window": "24h",
+        "isLive": true
+      },
+      "marketBuzz": null,
+      "trend": null,
+      "activityIndex": 922,
+      "activeEntities": 305,
+      "sentimentScore": -0.04,
+      "bullishPct": 0.22,
+      "bearishPct": 0.27,
+      "history": [],
+      "drivers": [],
+      "dataQuality": {
+        "thinData": true,
+        "warnings": ["baseline_short"]
+      },
+      "mentions": 3310,
+      "positiveCount": 720,
+      "negativeCount": 890,
+      "neutralCount": 1700,
+      "uniquePosts": 2104,
+      "uniqueSources": 118
+    }
+  ],
+  "period": {
+    "from": "2026-12-09T12:00:00.000Z",
+    "to": "2026-12-10T12:00:00.000Z",
+    "days": 1,
+    "window": "24h",
+    "isLive": true
+  },
+  "scope": "all",
+  "warnings": []
+}

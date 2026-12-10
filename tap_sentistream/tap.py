@@ -9,7 +9,7 @@ from singer_sdk import Tap
 from singer_sdk import typing as th  # JSON schema typing helpers
 
 from tap_sentistream.client import DEFAULT_URL_BASE
-from tap_sentistream.streams import TrendingTickersStream
+from tap_sentistream.streams import MarketSentimentStream, TrendingTickersStream
 
 if sys.version_info >= (3, 12):
     from typing import override
@@ -80,7 +80,7 @@ class TapSentiStream(Tap):
     @override
     def discover_streams(self) -> list[SentiStreamStream]:
         """Return a list of discovered streams."""
-        return [TrendingTickersStream(self)]
+        return [TrendingTickersStream(self), MarketSentimentStream(self)]
 
 
 if __name__ == "__main__":

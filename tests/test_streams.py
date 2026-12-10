@@ -1,6 +1,7 @@
-"""Tests for the trending_tickers stream.
+"""Tests for the trending_tickers and market_sentiment streams.
 
-The fixture is built by hand from the OpenAPI schema TrendingEntry; no response of a live API.
+The fixtures are built by hand from the OpenAPI schemas TrendingEntry and MarketResponse; no
+response of a live API.
 """
 
 from __future__ import annotations
@@ -17,23 +18,29 @@ import responses
 from responses import matchers
 from responses.registries import OrderedRegistry
 
-from tap_sentistream.streams import TrendingTickersStream
+from tap_sentistream.client import SentiStreamStream
 from tap_sentistream.tap import TapSentiStream
 
 API_KEY = "LSP-TEST"
 TRENDING_URL = "https://api.sentistream.dev/v1/tickers/trending"
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "trending.json").read_text())
+MARKET_URL = "https://api.sentistream.dev/v1/market/sentiment"
+FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURE = json.loads((FIXTURES / "trending.json").read_text())
+MARKET = json.loads((FIXTURES / "market.json").read_text())
 
 
 @pytest.fixture(autouse=True)
 def _no_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unexpected request fails at once instead of backing off for half a minute."""
-    monkeypatch.setattr(TrendingTickersStream, "backoff_max_tries", lambda _self: 1)
+    monkeypatch.setattr(SentiStreamStream, "backoff_max_tries", lambda _self: 1)
 
 
-def _sync(capsys: pytest.CaptureFixture[str], **config: Any) -> list[dict[str, Any]]:
-    """Run the tap and return the records it writes, as a target would read them."""
-    TapSentiStream(config={"api_key": API_KEY, **config}, validate_config=True).sync_all()
+def _sync(
+    capsys: pytest.CaptureFixture[str], stream: str = "trending_tickers", **config: Any
+) -> list[dict[str, Any]]:
+    """Sync one stream and return the records it writes, as a target would read them."""
+    tap = TapSentiStream(config={"api_key": API_KEY, **config}, validate_config=True)
+    tap.streams[stream].sync()
     messages = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     return [m["record"] for m in messages if m["type"] == "RECORD"]
 
@@ -184,3 +191,51 @@ def test_trending_warns_on_empty_page_before_total(
     assert len(records) == len(page)
     assert _offsets() == ["0", "100"]
     assert any("total=2000" in message for message in _warnings(caplog))
+
+
+@responses.activate
+def test_market_one_record_per_platform(capsys: pytest.CaptureFixture[str]) -> None:
+    """Each market is one record, keyed by its platform and its own period."""
+    responses.get(MARKET_URL, json=MARKET)
+
+    records = _sync(capsys, "market_sentiment")
+
+    assert [r["platform"] for r in records] == ["reddit", "news"]
+    for record, market in zip(records, MARKET["markets"], strict=True):
+        assert record["period_from"] == market["period"]["from"]
+        assert record["period_to"] == market["period"]["to"]
+        assert record["period"] == market["period"]
+    assert records[0]["history"] == MARKET["markets"][0]["history"]
+    assert records[0]["drivers"] == MARKET["markets"][0]["drivers"]
+    assert records[1]["dataQuality"] == MARKET["markets"][1]["dataQuality"]
+    assert records[1]["marketBuzz"] is None
+
+
+@responses.activate
+def test_market_sends_clamp(capsys: pytest.CaptureFixture[str]) -> None:
+    """The query carries clamp=true (lowercase, the API refuses True) and the settings."""
+    responses.get(MARKET_URL, json={**MARKET, "markets": []})
+
+    _sync(capsys, "market_sentiment", platform="reddit")
+
+    query = parse_qs(urlsplit(str(responses.calls[0].request.url)).query)
+    assert query == {
+        "platform": ["reddit"],
+        "window": ["24h"],
+        "assetType": ["stock,etf"],
+        "clamp": ["true"],
+    }
+
+
+@responses.activate
+def test_market_empty_markets(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """`markets: []` ends the stream without records, error or warning."""
+    responses.get(MARKET_URL, json={**MARKET, "markets": []})
+
+    records = _sync(capsys, "market_sentiment")
+
+    assert records == []
+    assert len(responses.calls) == 1
+    assert _warnings(caplog) == []
