@@ -2,6 +2,8 @@
 
 A [Singer](https://www.singer.io) tap for the SentiStream API, built with the [Meltano Tap SDK](https://sdk.meltano.com). It reads financial news and social sentiment into any Singer target.
 
+The tap needs a SentiStream API key, which means a SentiStream account. The free plan costs nothing and includes 250 requests a month and 30 days of history.
+
 ## Streams
 
 | Stream | Endpoint | What you get | Sync |
